@@ -31,7 +31,8 @@ export async function database(): Promise<Db> {
       db.collection("invitations").createIndex({ tokenHash: 1 }, { unique: true }),
       db.collection("invitations").createIndex({ familyId: 1, expiresAt: 1 }),
       db.collection("activities").createIndex({ familyId: 1, at: -1 }),
-      db.collection("rateLimits").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+      db.collection("rateLimits").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      db.collection("syncReceipts").createIndex({ createdAt: 1 })
     ]).then(() => {}).catch(error => { global.budgetIndexes = undefined; throw error; });
   }
   await global.budgetIndexes;

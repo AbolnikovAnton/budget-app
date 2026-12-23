@@ -6,3 +6,6 @@ node_modules/
 *.tsbuildinfo
 atlas-credentials.env
 test-results/
+
+/public/sw.js
+/public/sync-runtime.mjs

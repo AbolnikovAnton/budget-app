@@ -26,7 +26,12 @@ async function handle(request: NextRequest, context: Context) {
       if (raw.length > maxBody) throw new HttpError(413, "invalidInput");
       try { body = JSON.parse(raw); } catch { throw new HttpError(400, "invalidInput"); }
     }
-    const data = await budgetService({ id: session.user.id, name: session.user.name || session.user.email, email: session.user.email }, request.method, path, request.nextUrl, body);
+    const operationId = request.headers.get("x-budget-operation");
+    const expectedUser = request.headers.get("x-budget-user");
+    if (operationId && !expectedUser) throw new HttpError(400, "invalidInput");
+    if (expectedUser && expectedUser !== session.user.id) throw new HttpError(401, "signInRequired");
+    const sync = operationId && expectedUser ? { id: operationId, userId: expectedUser } : undefined;
+    const data = await budgetService({ id: session.user.id, name: session.user.name || session.user.email, email: session.user.email }, request.method, path, request.nextUrl, body, sync);
     return NextResponse.json(data, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     const safe = safeError(error);

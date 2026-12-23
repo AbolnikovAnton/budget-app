@@ -15,6 +15,8 @@ import { AVATAR_MAX_DATA_URL } from "./avatar";
 
 interface Invitation extends InviteInfo { familyId: string; tokenHash: string; createdBy: string; consumedAt: string | null; revokedAt: string | null }
 interface UserDocument { _id: string; name: string; email: string; familyCount: number; displayName?: string; avatarVersion?: string | null; avatar?: Buffer }
+interface SyncReceipt { _id: string; signature: string; createdAt: string }
+export interface SyncIdentity { id: string; userId: string }
 interface RateLimit { _id: string; count: number; expiresAt: Date }
 export class HttpError extends Error {
   constructor(public status: number, public code: string) { super(code); }
@@ -29,7 +31,7 @@ async function collections() {
     users: db.collection<UserDocument>("users"), families: db.collection<Family>("families"),
     plans: db.collection<InstallmentPlan>("plans"), expenses: db.collection<Expense>("expenses"), budgets: db.collection<MonthBudget>("budgets"),
     invitations: db.collection<Invitation>("invitations"), activities: db.collection<Activity>("activities"),
-    rates: db.collection<RateLimit>("rateLimits")
+    rates: db.collection<RateLimit>("rateLimits"), receipts: db.collection<SyncReceipt>("syncReceipts")
   };
 }
 type Collections = Awaited<ReturnType<typeof collections>>;
@@ -39,11 +41,18 @@ async function memberFamily(c: Collections, familyId: string, person: Person, se
   const member = family.members.find(item => item.userId === person.id)!;
   return { family, member };
 }
-async function withFamily<T>(person: Person, familyId: string, operation: (c: Collections, family: Family, member: Member, session: ClientSession) => Promise<T>) {
+async function withFamily<T>(person: Person, familyId: string, operation: (c: Collections, family: Family, member: Member, session: ClientSession) => Promise<T>, receipt?: { id: string; signature: string }) {
   const c = await collections();
   const client = await mongoClient();
   return client.withSession(session => session.withTransaction(async () => {
     const { family, member } = await memberFamily(c, familyId, person, session);
+    if (receipt) {
+      const previous = await c.receipts.findOne({ _id: receipt.id }, { session });
+      if (previous) {
+        if (previous.signature !== receipt.signature) fail(409, "conflict");
+        return { ok: true } as T;
+      }
+    }
     // Re-read the profile inside the transaction so a concurrent profile update cannot be rolled back by a retry.
     const latestProfile = await c.users.findOne({ _id: person.id }, { session, projection: { name: 1, displayName: 1, email: 1, avatarVersion: 1 } });
     if (!latestProfile) fail(401, "signInRequired");
@@ -53,7 +62,9 @@ async function withFamily<T>(person: Person, familyId: string, operation: (c: Co
     });
     // A real write is required even when name/email are unchanged.
     await c.families.updateOne({ _id: familyId }, { $inc: { accessRevision: 1 } }, { session });
-    return operation(c, family, member, session);
+    const result = await operation(c, family, member, session);
+    if (receipt) await c.receipts.insertOne({ _id: receipt.id, signature: receipt.signature, createdAt: new Date().toISOString() }, { session });
+    return result;
   }));
 }
 async function logActivity(c: Collections, person: Person, familyId: string, action: string, title: string, session: ClientSession, amountMinor?: number) {
@@ -78,7 +89,9 @@ async function verifyDataRevision(c: Collections, familyId: string, person: Pers
   if ((family.accessRevision ?? 0) !== revision) fail(409, "refreshRequired");
 }
 
-export async function budgetService(person: Person, method: string, path: string[], url: URL, body?: unknown) {
+export async function budgetService(person: Person, method: string, path: string[], url: URL, body?: unknown, sync?: SyncIdentity) {
+  if (sync && (sync.userId !== person.id || !idSchema.safeParse(sync.id).success)) fail(403, "forbidden");
+  if (sync && !(path[0] === "families" && ["expenses","plans","budget","settings"].includes(path[2]) && method !== "GET")) fail(400, "invalidInput");
   const c = await collections();
   const user = await c.users.findOne({ _id: person.id }, { projection: { name: 1, displayName: 1, email: 1, avatarVersion: 1 } });
   if (!user) fail(401, "signInRequired");
@@ -163,6 +176,9 @@ export async function budgetService(person: Person, method: string, path: string
   if (path[0] !== "families" || path.length < 3 || path.length > 4) fail(404, "notFound");
   const familyId = assertId(path[1]);
   const resource = path[2];
+  const receipt = sync ? { id: `${person.id}:${sync.id}`, signature: createHash("sha256").update(JSON.stringify([method, path, body])).digest("hex") } : undefined;
+  const writeFamily = <T>(operation: (c: Collections, family: Family, member: Member, session: ClientSession) => Promise<T>) =>
+    withFamily(person, familyId, operation, receipt);
   if (method === "GET" && (resource === "snapshot" || resource === "expenses") && path.length === 3) {
     const { family, member } = await memberFamily(c, familyId, person);
     const dataRevision = family.accessRevision ?? 0;
@@ -185,7 +201,7 @@ export async function budgetService(person: Person, method: string, path: string
 
   if (resource === "settings" && method === "PUT" && path.length === 3) {
     const input = settingsSchema.parse(body);
-    return withFamily(person, familyId, async (c, family, member, session) => {
+    return writeFamily(async (c, family, member, session) => {
       if (!canManage(member.role)) fail(403, "forbidden");
       if ((family.settingsRevision ?? 0) !== input.revision) fail(409, "conflict");
       await c.families.updateOne({ _id: familyId }, { $set: { budgetStartDay: input.budgetStartDay, settingsRevision: input.revision + 1 } }, { session });
@@ -197,12 +213,12 @@ export async function budgetService(person: Person, method: string, path: string
   if (resource === "plans") {
     if (method === "POST" && path.length === 3) {
       const input = planSchema.parse(body);
-      return withFamily(person, familyId, async (c, family, member, session) => {
+      return writeFamily(async (c, family, member, session) => {
         if (!canAdd(member.role)) fail(403, "forbidden");
         if (!family.members.some(item => item.userId === input.payerId)) fail(400, "payerInvalid");
         if (await c.plans.countDocuments({ familyId }, { session }) >= 500) fail(400, "planLimit");
         const now = new Date().toISOString();
-        const plan: InstallmentPlan = { _id: randomUUID(), familyId, ...input, authorId: person.id,
+        const plan: InstallmentPlan = { _id: sync?.id ?? randomUUID(), familyId, ...input, authorId: person.id,
           revision: 1, createdAt: now, updatedAt: now, cancelledFrom: null };
         await c.plans.insertOne(plan, { session });
         await logActivity(c, person, familyId, "planCreated", input.title, session);
@@ -212,7 +228,7 @@ export async function budgetService(person: Person, method: string, path: string
     if ((method === "PATCH" || method === "DELETE") && path.length === 4) {
       const planId = assertId(path[3]);
       const input = method === "PATCH" ? updatePlanSchema.parse(body) : cancelPlanSchema.parse(body);
-      return withFamily(person, familyId, async (c, family, member, session) => {
+      return writeFamily(async (c, family, member, session) => {
         const previous = await c.plans.findOne({ _id: planId, familyId }, { session });
         if (!previous) fail(404, "planNotFound");
         if (!canEdit(member.role, person.id, previous.authorId)) fail(403, "forbidden");
@@ -241,11 +257,11 @@ export async function budgetService(person: Person, method: string, path: string
   if (resource === "expenses") {
     if (method === "POST" && path.length === 3) {
       const input = expenseSchema.parse(body);
-      return withFamily(person, familyId, async (c, family, member, session) => {
+      return writeFamily(async (c, family, member, session) => {
         if (!canAdd(member.role)) fail(403, "forbidden");
         if (!family.members.some(item => item.userId === input.payerId)) fail(400, "payerInvalid");
         const now = new Date().toISOString();
-        const expense: Expense = { _id: randomUUID(), familyId, ...input, authorId: person.id, revision: 1, createdAt: now, updatedAt: now, deletedAt: null };
+        const expense: Expense = { _id: sync?.id ?? randomUUID(), familyId, ...input, authorId: person.id, revision: 1, createdAt: now, updatedAt: now, deletedAt: null };
         await c.expenses.insertOne(expense, { session });
         await logActivity(c, person, familyId, "expenseAdded", input.title, session, input.amountMinor);
         return { expense };
@@ -254,7 +270,7 @@ export async function budgetService(person: Person, method: string, path: string
     if ((method === "PATCH" || method === "DELETE") && path.length === 4) {
       const expenseId = assertId(path[3]);
       const input = method === "PATCH" ? updateExpenseSchema.parse(body) : revisionSchema.parse(body);
-      return withFamily(person, familyId, async (c, family, member, session) => {
+      return writeFamily(async (c, family, member, session) => {
         const previous = await c.expenses.findOne({ _id: expenseId, familyId, deletedAt: null }, { session });
         if (!previous) fail(404, "expenseNotFound");
         if (!canEdit(member.role, person.id, previous.authorId)) fail(403, "forbidden");
@@ -277,7 +293,7 @@ export async function budgetService(person: Person, method: string, path: string
 
   if (resource === "budget" && method === "PUT" && path.length === 3) {
     const input = budgetSchema.parse(body);
-    return withFamily(person, familyId, async (c, _family, member, session) => {
+    return writeFamily(async (c, _family, member, session) => {
       if (!canManage(member.role)) fail(403, "forbidden");
       const previous = await c.budgets.findOne({ familyId, month: input.month }, { session });
       if ((previous?.revision ?? 0) !== input.revision) fail(409, "conflict");
