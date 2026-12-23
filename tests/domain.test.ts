@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { toMinor, canAdd, canEdit, canManage, canChangeMember, validDate, budgetSchema, expenseSchema, inviteSchema, parseCursor, type Role } from "../lib/domain.ts";
+import { toMinor, canAdd, canEdit, canManage, canManagePlans, canChangeMember, validDate, budgetSchema, expenseSchema, inviteSchema, parseCursor, type Role } from "../lib/domain.ts";
 
 test("money conversion retains exact decimal amounts including commas and small agorot", () => {
   assert.equal(toMinor("0.01"), 1);
@@ -16,6 +16,7 @@ test("money refuses negatives, exponent notation, ambiguous separators and exces
 test("role matrix protects read-only access and authorship", () => {
   const all: Role[] = ["owner", "admin", "contributor", "viewer"];
   assert.deepEqual(all.map(canManage), [true, true, false, false]);
+  assert.deepEqual(all.map(canManagePlans), [true, true, false, false]);
   assert.deepEqual(all.map(canAdd), [true, true, true, false]);
   assert.deepEqual(all.map(role => canEdit(role, "me", "other")), [true, true, false, false]);
   assert.deepEqual(all.map(role => canEdit(role, "me", "me")), [true, true, true, false]);

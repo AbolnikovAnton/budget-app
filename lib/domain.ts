@@ -40,6 +40,7 @@ export interface Snapshot {
 }
 
 export function canManage(role: Role) { return role === "owner" || role === "admin"; }
+export function canManagePlans(role: Role) { return canManage(role); }
 export function canAdd(role: Role) { return role !== "viewer"; }
 export function canEdit(role: Role, userId: string, authorId: string) { return canManage(role) || (role === "contributor" && userId === authorId); }
 export function canChangeMember(actor: Role, target: Role, next?: Role) {

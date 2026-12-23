@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import "fake-indexeddb/auto";
-import { canRestore, commitSnapshot, MAX_OFFLINE_AGE, operationFor, projectSnapshot, reconcileAccount, type Account } from "../lib/offline.ts";
+import { canRestore, canQueueOperation, commitSnapshot, MAX_OFFLINE_AGE, operationFor, projectSnapshot, reconcileAccount, type Account } from "../lib/offline.ts";
 import { activeId, changeAccount, lockActive, readAccount, readActive } from "../lib/offline-store.ts";
 import { classifySyncResponse, runSync } from "../lib/sync-runtime.mjs";
 import { calculateSnapshot } from "../lib/calculators.ts";
@@ -110,4 +110,35 @@ test("retry/auth/conflict classification preserves transient failures rather tha
   assert.equal(classifySyncResponse(503),"retry");assert.equal(classifySyncResponse(429),"retry");
   assert.equal(classifySyncResponse(401),"auth");assert.equal(classifySyncResponse(409),"blocked");
   assert.equal(classifySyncResponse(200),"sent");
+});
+
+test("ordinary participants can queue only their own expenses; financial administration is read-only", () => {
+  const purchase=op("/expenses","POST",expense);
+  const plan=op("/plans","POST",{title:"Test plan",totalMinor:6000,paymentCount:3,firstDate:"2026-12-23",category:"shopping",payerId:user.id});
+  const budget=op("/budget","PUT",{month:"2026-12",totalMinor:10000,categoryLimits:{},revision:0});
+  const cycle=op("/settings","PUT",{budgetStartDay:10,revision:0});
+  const own=projectSnapshot(base,[purchase],user.id).expenses[0];
+  const other={...own,_id:"30000000-0000-4000-8000-000000000003",authorId:"another-user"};
+  const editOwn=op("/expenses/"+own._id,"PATCH",{...expense,revision:1,amountMinor:2000});
+  const deleteOther=op("/expenses/"+other._id,"DELETE",{revision:1});
+  const editPlan=op("/plans/"+plan.id,"PATCH",{...plan.body,revision:1});
+  const cancelPlan=op("/plans/"+plan.id,"DELETE",{revision:1,cancelledFrom:"2027-01-01"});
+  for (const role of ["owner","admin","contributor","viewer"] as const) {
+    const currentFamily={...family,members:family.members.map(m=>({...m,role}))};
+    const snapshot={...base,family:currentFamily,expenses:[own,other],plans:projectSnapshot(base,[plan],user.id).plans};
+    const record={...account(),families:[currentFamily],snapshots:{[family._id]:snapshot}};
+    const manage=role==="owner"||role==="admin";
+    assert.equal(canQueueOperation(record,purchase),role!=="viewer");
+    assert.equal(canQueueOperation(record,editOwn),role!=="viewer");
+    assert.equal(canQueueOperation(record,deleteOther),manage);
+    for(const action of [plan,editPlan,cancelPlan,budget,cycle]) assert.equal(canQueueOperation(record,action),manage);
+    assert.equal(projectSnapshot(snapshot,[editPlan],user.id).plans[0].revision,manage?2:1);
+    assert.equal(projectSnapshot(snapshot,[deleteOther],user.id).expenses.length,manage?1:2);
+  }
+  // A refreshed role denies queuing even if the cached snapshot came from an administrator.
+  const old={...account(),queue:[plan]};
+  const contributor={...family,members:family.members.map(m=>({...m,role:"contributor" as const}))};
+  const updated=reconcileAccount(old,user,[contributor]);
+  assert.equal(updated.snapshots[family._id].family.members[0].role,"contributor");
+  assert.equal(projectSnapshot(updated.snapshots[family._id],updated.queue,user.id).plans.length,0);
 });

@@ -4,7 +4,7 @@ import type { ClientSession, Filter } from "mongodb";
 import { database, mongoClient } from "./db";
 import {
   type Family, type Person, type Expense, type MonthBudget, type Activity, type Member, type InstallmentPlan,
-  type InviteInfo, type Role, canAdd, canEdit, canManage, canChangeMember,
+  type InviteInfo, type Role, canAdd, canEdit, canManage, canManagePlans, canChangeMember,
   familySchema, expenseSchema, updateExpenseSchema, budgetSchema, inviteSchema,
   memberSchema, revisionSchema, idSchema, expenseCursor, parseCursor,
   settingsSchema, planSchema, updatePlanSchema, cancelPlanSchema, todayLocal
@@ -214,7 +214,7 @@ export async function budgetService(person: Person, method: string, path: string
     if (method === "POST" && path.length === 3) {
       const input = planSchema.parse(body);
       return writeFamily(async (c, family, member, session) => {
-        if (!canAdd(member.role)) fail(403, "forbidden");
+        if (!canManagePlans(member.role)) fail(403, "forbidden");
         if (!family.members.some(item => item.userId === input.payerId)) fail(400, "payerInvalid");
         if (await c.plans.countDocuments({ familyId }, { session }) >= 500) fail(400, "planLimit");
         const now = new Date().toISOString();
@@ -229,9 +229,9 @@ export async function budgetService(person: Person, method: string, path: string
       const planId = assertId(path[3]);
       const input = method === "PATCH" ? updatePlanSchema.parse(body) : cancelPlanSchema.parse(body);
       return writeFamily(async (c, family, member, session) => {
+        if (!canManagePlans(member.role)) fail(403, "forbidden");
         const previous = await c.plans.findOne({ _id: planId, familyId }, { session });
         if (!previous) fail(404, "planNotFound");
-        if (!canEdit(member.role, person.id, previous.authorId)) fail(403, "forbidden");
         if (previous.revision !== input.revision) fail(409, "conflict");
         if (previous.cancelledFrom) fail(400, "planClosed");
         const now = new Date().toISOString();

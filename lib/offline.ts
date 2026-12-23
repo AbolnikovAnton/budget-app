@@ -1,4 +1,4 @@
-import { budgetSchema, cancelPlanSchema, expenseSchema, planSchema, revisionSchema, settingsSchema, updateExpenseSchema, updatePlanSchema, type Expense, type Family, type InstallmentPlan, type MonthBudget, type Person, type RawSnapshot } from "./domain.ts";
+import { canAdd, canEdit, canManage, canManagePlans, budgetSchema, cancelPlanSchema, expenseSchema, planSchema, revisionSchema, settingsSchema, updateExpenseSchema, updatePlanSchema, type Expense, type Family, type InstallmentPlan, type MonthBudget, type Person, type RawSnapshot } from "./domain.ts";
 
 export type Operation = { id: string; userId: string; familyId: string; path: string; method: "POST" | "PATCH" | "PUT" | "DELETE"; body: Record<string, unknown>; createdAt: string; label: string; status: "pending" | "sent" | "blocked"; error?: string };
 export type Account = { user: Person; families: Family[]; snapshots: Record<string, RawSnapshot>; queue: Operation[]; verifiedAt: number };
@@ -26,12 +26,31 @@ export function operationFor(userId: string, path: string, method: string, body:
   else return null;
   return { id, userId, familyId, path, method: method as Operation["method"], body: input, createdAt, label, status: "pending" };
 }
+// Check the same matrix as the server. Existing author IDs are taken from projected records, never from the queued payload.
+function canProjectOperation(family: Family, expenses: Expense[], op: Operation, userId: string) {
+  const role = family.members.find(member => member.userId === userId)?.role;
+  if (!role || op.userId !== userId || op.familyId !== family._id) return false;
+  const [, , resource, target] = op.path.split("/");
+  if (resource === "plans") return canManagePlans(role);
+  if (resource === "budget" || resource === "settings") return canManage(role);
+  if (resource !== "expenses") return false;
+  if (op.method === "POST") return canAdd(role);
+  const previous = expenses.find(item => item._id === target);
+  return Boolean(previous && canEdit(role, userId, previous.authorId));
+}
+export function canQueueOperation(account: Account, op: Operation) {
+  const family = account.families.find(f => f._id === op.familyId);
+  if (!family || account.user.id !== op.userId) return false;
+  const base = account.snapshots[family._id];
+  const previous = base ? projectSnapshot({ ...base, family: { ...base.family, members: family.members } }, account.queue, op.userId).expenses : [];
+  return canProjectOperation(family, previous, op, op.userId);
+}
 export function projectSnapshot(base: RawSnapshot, queue: Operation[], userId: string): RawSnapshot {
   let family = { ...base.family }, expenses = [...base.expenses], plans = [...base.plans], budgets = [...base.budgets];
   for (const op of queue) {
     if (op.familyId !== family._id || op.userId !== userId) continue;
     // Blocked changes remain visible in the queue, not in the official totals.
-    if (op.status === "blocked") break;
+    if (op.status === "blocked" || (op.status === "pending" && !canProjectOperation(family, expenses, op, userId))) break;
     const [, , resource, target] = op.path.split("/");
     const { revision, ...fields } = op.body;
     if (resource === "expenses") {
@@ -59,7 +78,7 @@ export function projectSnapshot(base: RawSnapshot, queue: Operation[], userId: s
 }
 export function reconcileAccount(current: Account, user: Person, families: Family[], now = Date.now()): Account {
   const allowed = new Set(families.map(f => f._id));
-  return { ...current, user, families, verifiedAt: now, snapshots: Object.fromEntries(Object.entries(current.snapshots).filter(([id]) => allowed.has(id))),
+  return { ...current, user, families, verifiedAt: now, snapshots: Object.fromEntries(Object.entries(current.snapshots).filter(([id]) => allowed.has(id)).map(([id,snapshot]) => [id, { ...snapshot, family: { ...snapshot.family, members: families.find(f => f._id === id)!.members } }])),
     queue: current.queue.map(op => !allowed.has(op.familyId) && op.status !== "sent" ? { ...op, status: "blocked" as const, error: "familyNotFound" } : op).filter(op => op.status !== "sent" || allowed.has(op.familyId)) };
 }
 export function nextOperation(account: Account) {
