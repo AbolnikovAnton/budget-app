@@ -73,21 +73,25 @@ test("durable queue survives reopen and ambiguous response, reuses exact operati
   const originalFetch=globalThis.fetch;
   const receipts=new Set<string>();
   const requests:string[]=[];
-  let dropResponse=true, serverConflict=false, currentUser=user.id;
+  let dropResponse=true, badAck=false, serverConflict=false, currentUser=user.id;
   globalThis.fetch=async (url,options)=>{
-    if (url==="/api/budget/families") return Response.json({user:{...user,id:currentUser},families:[family]});
+    if (url==="/api/budget/families") return Response.json({user:{...user,id:currentUser},families:currentUser===user.id?[family]:[]});
     const headers=new Headers(options?.headers); const id=headers.get("x-budget-operation")!;
     assert.equal(headers.get("x-budget-user"),user.id); requests.push(id);
     if(serverConflict) return Response.json({error:"conflict"},{status:409});
     receipts.add(id);
     if(dropResponse) {dropResponse=false; throw Error("network dropped after commit");}
-    return Response.json({ok:true});
+    return Response.json(badAck?{ok:true}:{ok:true,acknowledgedOperation:id});
   };
   try {
     assert.equal(await runSync(user.id),"retry");
     assert.equal((await readAccount(user.id))!.queue[0].status,"pending");
+    badAck=true;
+    assert.equal(await runSync(user.id),"retry");
+    assert.equal((await readAccount(user.id))!.queue[0].status,"pending");
+    badAck=false;
     assert.equal(await runSync(user.id),"ok");
-    assert.deepEqual(requests,[payment.id,payment.id]);
+    assert.deepEqual(requests,[payment.id,payment.id,payment.id]);
     assert.equal(receipts.size,1);
     assert.equal((await readAccount(user.id))!.queue[0].status,"sent");
     const conflict=op("/expenses","POST",expense); const later=op("/expenses","POST",expense);
@@ -98,7 +102,7 @@ test("durable queue survives reopen and ambiguous response, reuses exact operati
     assert.equal(requests.at(-1),conflict.id);
     // A different account session cannot send the prior user's queue.
     await changeAccount(user.id,current=>({...current!,queue:[later]}),true);
-    currentUser="another-user";
+    currentUser="30000000-0000-4000-8000-000000000003";
     const count=requests.length;
     assert.equal(await runSync(user.id),"auth");
     assert.equal(requests.length,count);

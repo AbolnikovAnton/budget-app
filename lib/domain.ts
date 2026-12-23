@@ -41,9 +41,10 @@ export interface Snapshot {
 
 export function canManage(role: Role) { return role === "owner" || role === "admin"; }
 export function canManagePlans(role: Role) { return canManage(role); }
-export function canAdd(role: Role) { return role !== "viewer"; }
+export function canAdd(role: Role) { return role === "owner" || role === "admin" || role === "contributor"; }
 export function canEdit(role: Role, userId: string, authorId: string) { return canManage(role) || (role === "contributor" && userId === authorId); }
 export function canChangeMember(actor: Role, target: Role, next?: Role) {
+  if (!roles.includes(actor) || !roles.includes(target) || (next !== undefined && !roles.includes(next))) return false;
   if (target === "owner" || next === "owner") return false;
   if (actor === "owner") return true;
   return actor === "admin" && target !== "admin" && next !== "admin";
@@ -74,7 +75,7 @@ function periodBoundary(year: number, monthIndex: number, startDay: number) {
   return new Date(Date.UTC(year, monthIndex, Math.min(startDay, lastDay)));
 }
 export function budgetPeriod(month: string, startDay = 1): BudgetPeriod {
-  if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(month) || !Number.isInteger(startDay) || startDay < 1 || startDay > 31) throw new Error("invalidInput");
+  if (!/^(1999-12|20\d{2}-(0[1-9]|1[0-2]))$/.test(month) || !Number.isInteger(startDay) || startDay < 1 || startDay > 31) throw new Error("invalidInput");
   const [year, calendarMonth] = month.split("-").map(Number);
   const start = periodBoundary(year, calendarMonth - 1, startDay);
   const endExclusive = periodBoundary(year, calendarMonth, startDay);
@@ -102,7 +103,7 @@ export function validDate(value: string) {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 export const idSchema = z.uuid();
-export const monthSchema = z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/);
+export const monthSchema = z.string().regex(/^(1999-12|20\d{2}-(0[1-9]|1[0-2]))$/);
 const minorSchema = z.number().int().min(0).max(10_000_000_000);
 export const familySchema = z.object({ name: z.string().trim().min(1).max(60), currency: z.enum(currencies), budgetStartDay: z.number().int().min(1).max(31).default(10) }).strict();
 export const settingsSchema = z.object({ budgetStartDay: z.number().int().min(1).max(31), revision: z.number().int().min(0) }).strict();

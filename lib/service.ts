@@ -5,19 +5,19 @@ import { database, mongoClient } from "./db";
 import {
   type Family, type Person, type Expense, type MonthBudget, type Activity, type Member, type InstallmentPlan,
   type InviteInfo, type Role, canAdd, canEdit, canManage, canManagePlans, canChangeMember,
-  familySchema, expenseSchema, updateExpenseSchema, budgetSchema, inviteSchema,
+  roles, familySchema, expenseSchema, updateExpenseSchema, budgetSchema, inviteSchema,
   memberSchema, revisionSchema, idSchema, expenseCursor, parseCursor,
   settingsSchema, planSchema, updatePlanSchema, cancelPlanSchema, todayLocal
 } from "./domain";
 import { ZodError, z } from "zod";
 import { normalizeAvatar } from "./avatar-server";
 import { AVATAR_MAX_DATA_URL } from "./avatar";
+import { takeRateLimit, type RateLimit } from "./rate-limit";
 
 interface Invitation extends InviteInfo { familyId: string; tokenHash: string; createdBy: string; consumedAt: string | null; revokedAt: string | null }
 interface UserDocument { _id: string; name: string; email: string; familyCount: number; displayName?: string; avatarVersion?: string | null; avatar?: Buffer }
 interface SyncReceipt { _id: string; signature: string; createdAt: string }
 export interface SyncIdentity { id: string; userId: string }
-interface RateLimit { _id: string; count: number; expiresAt: Date }
 export class HttpError extends Error {
   constructor(public status: number, public code: string) { super(code); }
 }
@@ -36,9 +36,10 @@ async function collections() {
 }
 type Collections = Awaited<ReturnType<typeof collections>>;
 async function memberFamily(c: Collections, familyId: string, person: Person, session?: ClientSession) {
-  const family = await c.families.findOne({ _id: familyId, "members.userId": person.id }, { session });
-  if (!family) fail(404, "familyNotFound");
-  const member = family.members.find(item => item.userId === person.id)!;
+  const family = await c.families.findOne({ _id: familyId, members: { $elemMatch: { userId: person.id, role: { $in: [...roles] } } } }, { session });
+  if (!family || !Array.isArray(family.members)) fail(404, "familyNotFound");
+  const member = family.members.find(item => item.userId === person.id);
+  if (!member || !roles.includes(member.role)) fail(404, "familyNotFound");
   return { family, member };
 }
 async function withFamily<T>(person: Person, familyId: string, operation: (c: Collections, family: Family, member: Member, session: ClientSession) => Promise<T>, receipt?: { id: string; signature: string }) {
@@ -90,18 +91,20 @@ async function verifyDataRevision(c: Collections, familyId: string, person: Pers
 }
 
 export async function budgetService(person: Person, method: string, path: string[], url: URL, body?: unknown, sync?: SyncIdentity) {
+  if (!sync && method !== "GET" && path[0] === "families" && ["expenses","plans","budget","settings"].includes(path[2])) fail(409, "refreshRequired");
   if (sync && (sync.userId !== person.id || !idSchema.safeParse(sync.id).success)) fail(403, "forbidden");
   if (sync && !(path[0] === "families" && ["expenses","plans","budget","settings"].includes(path[2]) && method !== "GET")) fail(400, "invalidInput");
   const c = await collections();
+  if (!(await takeRateLimit(c.rates, person.id))) fail(429, "tooManyRequests");
   const user = await c.users.findOne({ _id: person.id }, { projection: { name: 1, displayName: 1, email: 1, avatarVersion: 1 } });
   if (!user) fail(401, "signInRequired");
   // Use the current verified login profile; email-bound invitations follow this profile.
   person = { id: user._id, name: user.displayName || user.name, email: user.email, avatarVersion: user.avatarVersion ?? null };
-  const minute = Math.floor(Date.now() / 60_000);
-  const rate = await c.rates.findOneAndUpdate({ _id: `${person.id}:${minute}` }, {
-    $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date((minute + 2) * 60_000) }
-  }, { upsert: true, returnDocument: "after" });
-  if ((rate?.count ?? 0) > 120) fail(429, "tooManyRequests");
+  if (method === "GET" && path[0] === "operations" && path.length === 2) {
+    const id = assertId(path[1]);
+    const receipt = await c.receipts.findOne({ _id: `${person.id}:${id}` }, { projection: { _id: 1 } });
+    return { acknowledgedOperation: receipt ? id : null };
+  }
 
   if (path.length === 1 && path[0] === "profile" && method === "PATCH") {
     const input = z.object({
@@ -135,7 +138,7 @@ export async function budgetService(person: Person, method: string, path: string
 
   if (path[0] === "families" && path.length === 1) {
     if (method === "GET") {
-      const families = await c.families.find({ "members.userId": person.id }).sort({ createdAt: 1 }).toArray();
+      const families = await c.families.find({ members: { $elemMatch: { userId: person.id, role: { $in: [...roles] } } } }).sort({ createdAt: 1 }).toArray();
       return { families, user: person };
     }
     if (method === "POST") {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { budgetService, HttpError, safeError } from "@/lib/service";
+import { readBoundedJson, RequestValidationError, verifyExpectedUser, verifyMutationHeaders, requiresOperationId } from "@/lib/request-security";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -10,32 +11,27 @@ type Context = { params: Promise<{ path?: string[] }> };
 async function handle(request: NextRequest, context: Context) {
   try {
     if (request.method !== "GET") {
-      const origin = request.headers.get("origin");
       const expected = process.env.AUTH_URL ? new URL(process.env.AUTH_URL).origin : request.nextUrl.origin;
-      if (!origin || origin !== expected || request.headers.get("sec-fetch-site") === "cross-site") throw new HttpError(403, "forbidden");
-      if (!request.headers.get("content-type")?.startsWith("application/json")) throw new HttpError(415, "invalidInput");
+      verifyMutationHeaders(request.headers, expected);
     }
     const session = await auth();
     if (!session?.user.id || !session.user.email) throw new HttpError(401, "signInRequired");
     const { path = [] } = await context.params;
     const maxBody = request.method === "PATCH" && path.length === 1 && path[0] === "profile" ? 20_000 : 16_384;
-    let body: unknown;
-    if (request.method !== "GET") {
-      if (Number(request.headers.get("content-length") || 0) > maxBody) throw new HttpError(413, "invalidInput");
-      const raw = await request.text();
-      if (raw.length > maxBody) throw new HttpError(413, "invalidInput");
-      try { body = JSON.parse(raw); } catch { throw new HttpError(400, "invalidInput"); }
-    }
     const operationId = request.headers.get("x-budget-operation");
-    const expectedUser = request.headers.get("x-budget-user");
-    if (operationId && !expectedUser) throw new HttpError(400, "invalidInput");
-    if (expectedUser && expectedUser !== session.user.id) throw new HttpError(401, "signInRequired");
-    const sync = operationId && expectedUser ? { id: operationId, userId: expectedUser } : undefined;
+    // Bind writes (and receipt lookup) to the account displayed by the client, not a
+    // possibly different session cookie after another tab has signed in.
+    const expectedUser = verifyExpectedUser(request.headers, session.user.id, request.method !== "GET" || path[0] === "operations" || operationId !== null);
+    if (requiresOperationId(request.method,path) && !operationId) throw new HttpError(409,"refreshRequired");
+    const body = request.method !== "GET" ? await readBoundedJson(request, maxBody) : undefined;
+    const sync = operationId !== null && expectedUser ? { id: operationId, userId: expectedUser } : undefined;
     const data = await budgetService({ id: session.user.id, name: session.user.name || session.user.email, email: session.user.email }, request.method, path, request.nextUrl, body, sync);
-    return NextResponse.json(data, { headers: { "Cache-Control": "private, no-store" } });
+    // A sync acknowledgement is emitted only after the service's transaction has committed
+    // (or an already committed receipt with the identical signature was found).
+    return NextResponse.json(sync ? { ...data, acknowledgedOperation: sync.id } : data, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
-    const safe = safeError(error);
-    return NextResponse.json({ error: safe.code }, { status: safe.status, headers: { "Cache-Control": "private, no-store" } });
+    const safe = error instanceof RequestValidationError ? error : safeError(error);
+    return NextResponse.json({ error: safe.code }, { status: safe.status, headers: { "Cache-Control": "private, no-store", ...(safe.status === 429 ? { "Retry-After": "60" } : {}) } });
   }
 }
 export const GET = handle;

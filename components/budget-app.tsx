@@ -19,19 +19,27 @@ import { avatarUrl } from "@/lib/avatar";
 import { canRestore, canQueueOperation, commitSnapshot, operationFor, projectSnapshot, reconcileAccount, type Account } from "@/lib/offline";
 import { activeId, changeAccount, lockActive, readAccount, readActive } from "@/lib/offline-store";
 import { runSync } from "@/lib/sync-runtime.mjs";
+import { isApiResponse } from "@/lib/validation.mjs";
+import { timeoutSignal } from "@/lib/web-compat.mjs";
+import { canReviewUnconfirmed, chooseOnlineAttempt, clearOnlineMarker, definitiveRejection, readOnlineMarker, rememberOnlineMarker, type OnlineAttempt } from "@/lib/online-operation";
 
 type Tab = "overview" | "expenses" | "budgets" | "plans" | "family" | "history";
 type Dialog = { kind: "plan"; plan?: InstallmentPlan } | { kind: "cancelPlan"; plan: InstallmentPlan } | { kind: "expense"; expense?: Expense } | { kind: "budget" } | { kind: "settings" } | { kind: "invite" } | { kind: "create" } |
   { kind: "deleteExpense"; expense: Expense } | { kind: "removeMember"; userId: string; name: string };
 
 class ApiError extends Error { constructor(public code: string, public status: number) { super(code); } }
-async function api<T>(path: string, method = "GET", body?: unknown, expectedUser?: string): Promise<T> {
-  const response = await fetch(`/api/budget/${path}`, { method, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(20_000),
-    headers: { ...(method !== "GET" ? { "Content-Type": "application/json" } : {}), ...(expectedUser ? { "X-Budget-User": expectedUser } : {}) },
+async function api<T>(path: string, method = "GET", body?: unknown, expectedUser?: string, operationId?: string): Promise<T> {
+  if (method !== "GET" && !expectedUser) throw new ApiError("signInRequired",401);
+  const response = await fetch(`/api/budget/${path}`, { method, cache: "no-store", credentials: "same-origin", signal: timeoutSignal(20_000),
+    headers: { ...(method !== "GET" ? { "Content-Type": "application/json" } : {}), ...(expectedUser ? { "X-Budget-User": expectedUser } : {}), ...(operationId ? { "X-Budget-Operation": operationId } : {}) },
     ...(method !== "GET" ? { body: JSON.stringify(body ?? {}) } : {}) });
-  let data;
+  let data: unknown;
   try { data = await response.json(); } catch { throw new ApiError("connectionError", response.status); }
-  if (!response.ok) throw new ApiError(data.error || "connectionError", response.status);
+  if (!response.ok) {
+    const code = data && typeof data === "object" && "error" in data && typeof data.error === "string" && data.error.length <=100 ? data.error : "connectionError";
+    throw new ApiError(code,response.status);
+  }
+  if (!isApiResponse(path,method,data,expectedUser,operationId)) throw new ApiError("invalidResponse",response.status);
   return data as T;
 }
 
@@ -39,8 +47,13 @@ async function fetchCompleteSnapshot(id: string, identity: string) {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const data = await api<RawSnapshot>(`families/${id}/snapshot`, "GET", undefined, identity);
+      const seenCursors = new Set<string>(), seenExpenses = new Set(data.expenses.map(item => item._id));
       while (data.nextCursor) {
-        const page = await api<{ expenses: Expense[]; nextCursor: string | null }>(`families/${id}/expenses?dataRevision=${data.dataRevision}&cursor=${encodeURIComponent(data.nextCursor)}`, "GET", undefined, identity);
+        if (seenCursors.has(data.nextCursor)) throw new ApiError("invalidResponse",502);
+        seenCursors.add(data.nextCursor);
+        const page = await api<{ expenses: Expense[]; nextCursor: string | null; dataRevision: number }>(`families/${id}/expenses?dataRevision=${data.dataRevision}&cursor=${encodeURIComponent(data.nextCursor)}`, "GET", undefined, identity);
+        if (page.dataRevision !== data.dataRevision || page.expenses.some(item => seenExpenses.has(item._id))) throw new ApiError("invalidResponse",502);
+        for (const item of page.expenses) seenExpenses.add(item._id);
         data.expenses.push(...page.expenses); data.nextCursor = page.nextCursor;
       }
       return data;
@@ -78,11 +91,24 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
   const [offline, setOffline] = useState(false);
   const [offlineBusy, setOfflineBusy] = useState(false);
   const accountRef = useRef<Account | undefined>(undefined);
+  const onlineAttempt = useRef<OnlineAttempt | undefined>(undefined);
+  const onlineInFlight = useRef(false);
+  const [onlineMarker,setOnlineMarker] = useState<string | undefined>();
+  const [onlineChecking,setOnlineChecking] = useState(false);
   const userRef = useRef<Person | null>(demo ? demoUser : null);
   const updateAccount = useCallback((record: Account | undefined) => {
     accountRef.current = record; setOfflineAccount(record);
   }, []);
-  const updateUser = useCallback((person: Person | null) => { userRef.current = person; setUser(person); }, []);
+  const updateUser = useCallback((person: Person | null) => {
+    if (userRef.current?.id !== person?.id) {
+      onlineAttempt.current = undefined;
+      setOnlineMarker(undefined);
+    }
+    userRef.current = person; setUser(person);
+    if (person && !demo) void readOnlineMarker(person.id).then(marker=>{
+      if(userRef.current?.id===person.id && !onlineInFlight.current) setOnlineMarker(marker?.id);
+    }).catch(()=>{if(userRef.current?.id===person.id)setError("operationStorage");});
+  }, [demo]);
   const sequence = useRef(0);
   const followCurrentPeriod = useRef(true);
   const previousFamilyId = useRef("");
@@ -141,7 +167,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
         if (await activeId()) await lockActive();
         if (userRef.current?.id === result.user.id) updateAccount(undefined);
       }
-    } catch { /* The online application doesn't depend on browser storage. */ }
+    } catch { updateAccount(undefined); setError("offlineStorage"); /* Preserve unreadable records; never silently replace them. */ }
     return result;
   }, [updateAccount, updateUser]);
   useEffect(() => {
@@ -154,7 +180,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
         if (issue instanceof ApiError && issue.status === 401) {
           await lockActive().catch(() => {}); updateAccount(undefined); updateUser(null);
         } else {
-          const cached = await readActive().catch(() => undefined);
+          const cached = await readActive().catch(() => { setError("offlineStorage"); return undefined; });
           const unavailable = !(issue instanceof ApiError) || issue.status >= 500 || issue.status === 429;
           if (unavailable && cached && canRestore(cached)) {
             updateAccount(cached); updateUser(cached.user); setFamilies(cached.families);
@@ -175,7 +201,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     if (!identity) return;
     if (!silent) setLoading(true);
     try {
-      const local = await readAccount(identity).catch(() => undefined);
+      const local = await readAccount(identity).catch(() => { updateAccount(undefined); setError("offlineStorage"); return undefined; });
       if (current !== sequence.current || userRef.current?.id !== identity) return;
       const trustedId = await activeId().catch(() => undefined);
       if (local && trustedId !== identity && accountRef.current?.user.id === identity) {
@@ -264,6 +290,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
   }, [demo, user, familyId, loadFamilies]);
   const enableOffline = async () => {
     if (!user || offlineBusy || offline || demo) return;
+    if (onlineMarker || onlineInFlight.current || await readOnlineMarker(user.id).catch(()=>({id:"unknown"}))) { setError("operationPending"); return; }
     setOfflineBusy(true);
     try {
       if (offlineAccount) {
@@ -285,18 +312,81 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     } catch (issue) { setError(issue instanceof ApiError ? issue.code : "offlineStorage"); }
     finally { setOfflineBusy(false); }
   };
+  async function clearAttempt(identity: string, id: string, lastAttemptAt?:number) {
+    try { if(!await clearOnlineMarker(identity,id,lastAttemptAt)) throw new ApiError("operationPending",409); } catch { throw new ApiError("operationStorage",503); }
+    if (onlineAttempt.current?.operation.id===id) onlineAttempt.current=undefined;
+    if (userRef.current?.id===identity) setOnlineMarker(undefined);
+  }
+  async function sendOnlineAttempt(attempt: OnlineAttempt) {
+    const entry=attempt.operation, identity=entry.userId;
+    if (userRef.current?.id!==identity) throw new ApiError("signInRequired",401);
+    if (onlineInFlight.current) throw new ApiError("operationPending",409);
+    onlineInFlight.current=true;
+    onlineAttempt.current=attempt;
+    attempt.attempts++;
+    try {
+      const marker=await rememberOnlineMarker(identity,entry.id,Date.now(),true);
+      if(marker?.id!==entry.id) throw new ApiError("operationPending",409);
+      const result=await api(entry.path,entry.method,entry.body,identity,entry.id);
+      await clearAttempt(identity,entry.id);
+      return result;
+    } catch (issue) {
+      // After an ambiguous attempt, even a subsequent rejection cannot prove the original write failed.
+      if (attempt.attempts===1 && issue instanceof ApiError && definitiveRejection(issue.status) && issue.code!=="connectionError") {
+        await clearAttempt(identity,entry.id);
+        throw issue;
+      }
+      if (issue instanceof ApiError && issue.status===401) throw issue;
+      throw new ApiError("operationUnknown",503);
+    } finally { onlineInFlight.current=false; }
+  }
+  async function resolveOnlinePending(reviewAndClear = false) {
+    const identity=user?.id;
+    if (!identity || userRef.current?.id!==identity || onlineInFlight.current || onlineChecking) return;
+    let marker;
+    try { marker=await readOnlineMarker(identity); }
+    catch { setError("operationStorage"); return; }
+    if (!marker) { setOnlineMarker(undefined); return; }
+    const id=marker.id;
+    setOnlineChecking(true);
+    try {
+      const status=await api<{ acknowledgedOperation: string | null }>("operations/"+id,"GET",undefined,identity);
+      if (userRef.current?.id!==identity) return;
+      if (status.acknowledgedOperation===id) {
+        await clearAttempt(identity,id); setError(""); setDialog(null); await reload(true); return;
+      }
+      if (reviewAndClear) {
+        if(!canReviewUnconfirmed(marker)){setError("operationWait");return;}
+        if (window.confirm(t("operationReviewConfirm"))) { await clearAttempt(identity,id,marker.lastAttemptAt); setError(""); setDialog(null); await reload(true); }
+        return;
+      }
+      if (onlineAttempt.current?.operation.id===id) {
+        await sendOnlineAttempt(onlineAttempt.current); setError(""); setDialog(null); await reload(true); return;
+      }
+      setError("operationUnknown");
+    } catch (issue) { setError(issue instanceof ApiError ? issue.code : "operationUnknown"); }
+    finally { setOnlineChecking(false); }
+  }
   async function saveFinancial(path: string, method: string, body?: unknown, label = "") {
-    const identity = userRef.current?.id;
-    if (!identity) throw new ApiError("signInRequired", 401);
+    // Use the account from the rendered form, never a newly switched session's mutable ref.
+    const identity = user?.id;
+    if (!identity || userRef.current?.id!==identity) throw new ApiError("signInRequired", 401);
     let entry;
     try { entry = operationFor(identity, path, method, body ?? {}, label); } catch { throw new ApiError("invalidInput",400); }
-    if (!entry) {
-      if (offline) throw new ApiError("onlineOnly", 503);
-      return api(path, method, body, identity);
-    }
-    if (!accountRef.current || accountRef.current.user.id !== identity) {
-      if (offline) throw new ApiError("trustDeviceFirst", 503);
-      return api(path, method, body, identity);
+    if (!entry) throw new ApiError("invalidInput",400);
+    let marker: string | undefined;
+    try { marker=(await readOnlineMarker(identity))?.id; } catch { throw new ApiError("operationStorage",503); }
+    if (marker || !accountRef.current || accountRef.current.user.id !== identity) {
+      if (offline) throw new ApiError(marker ? "operationPending" : "trustDeviceFirst",503);
+      if (onlineInFlight.current) throw new ApiError("operationPending",409);
+      const attempt=chooseOnlineAttempt(marker,onlineAttempt.current,entry);
+      if (!attempt) { setOnlineMarker(marker); throw new ApiError("operationPending",409); }
+      try {
+        const claimed=await rememberOnlineMarker(identity,attempt.operation.id);
+        if(claimed?.id!==attempt.operation.id){setOnlineMarker(claimed?.id);throw new ApiError("operationPending",409);}
+      } catch(issue) { if(issue instanceof ApiError)throw issue;throw new ApiError("operationStorage",503); }
+      setOnlineMarker(attempt.operation.id);
+      return sendOnlineAttempt(attempt);
     }
     if (!canRestore(accountRef.current) || await activeId().catch(() => undefined) !== identity) throw new ApiError("offlineExpired", 401);
     const saved = await changeAccount(identity, record => {
@@ -324,6 +414,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     if (offline || !navigator.onLine) { setError("onlineOnly"); return; }
     const identity = userRef.current?.id;
     if (!identity) return;
+    if (onlineMarker || onlineInFlight.current || await readOnlineMarker(identity).catch(()=>({id:"unknown"}))) { setError("operationPending"); return; }
     const latest = await readAccount(identity).catch(() => undefined);
     if (latest?.queue.some(op => op.status !== "sent")) { setError("pendingBeforeLogout"); return; }
     try { await changeAccount(identity, current => {
@@ -349,7 +440,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     if (offline) { setError("onlineOnly"); return; }
     setMemberBusy(memberId);
     try {
-      await api(`families/${familyId}/members/${memberId}`, nextRole ? "PATCH" : "DELETE", nextRole ? { role: nextRole } : {});
+      await api(`families/${familyId}/members/${memberId}`, nextRole ? "PATCH" : "DELETE", nextRole ? { role: nextRole } : {}, user?.id);
       await reload();
     } catch (issue) { setError(issue instanceof ApiError ? issue.code : "connectionError"); }
     finally { setMemberBusy(""); }
@@ -358,7 +449,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     if (offline) { setError("onlineOnly"); return; }
     setJoinBusy(true); setError("");
     try {
-      const result = await api<{ familyId: string }>("join", "POST", { token: inviteToken });
+      const result = await api<{ familyId: string }>("join", "POST", { token: inviteToken }, user?.id);
       await loadFamilies(); setFamilyId(result.familyId); setInviteToken("");
       window.history.replaceState(null, "", "/");
     } catch (issue) { setError(issue instanceof ApiError ? issue.code : "connectionError"); }
@@ -367,13 +458,13 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
   function loadMore() { setVisibleCount(count => count + 100); }
 
   const themeControls = <div className="appearance-controls">
-    <button className="quiet-button language-button" onClick={() => setLanguage(language === "ru" ? "en" : "ru")} aria-label={language === "ru" ? "Switch to English" : "Переключить на русский"}>{language === "ru" ? "EN" : "RU"}</button>
+    <button className="quiet-button language-button" onClick={() => setLanguage(language === "ru" ? "en" : "ru")} lang={language === "ru" ? "en" : "ru"} aria-label={language === "ru" ? "EN — Switch to English" : "RU — Переключить на русский"}>{language === "ru" ? "EN" : "RU"}</button>
     <button className="icon-button" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label={t(theme === "dark" ? "lightTheme" : "darkTheme")}>{theme === "dark" ? <Sun size={19} /> : <Moon size={19} />}</button>
   </div>;
   const brand = <div className="brand"><span className="brand-mark"><Leaf size={22} /></span><div>{t("brand")}<small>{t("tagline")}</small></div></div>;
   const errorBox = error && <div className="error-banner" role="alert"><span>{t(error)}</span><button className="icon-button" onClick={() => setError("")} aria-label={t("close")}><X size={17} /></button></div>;
 
-  if (authLoading) return <main className="loading-screen">{brand}<LoaderCircle className="spinner" /><p>{t("loading")}</p></main>;
+  if (authLoading) return <main className="loading-screen">{brand}<LoaderCircle className="spinner" aria-hidden="true" /><p role="status">{t("loading")}</p></main>;
   if (!user) return <div className="login-shell">
     <header className="login-header">{brand}{themeControls}</header>
     <main className="login-main"><section className="login-copy"><div className="eyebrow"><ShieldCheck size={15} /> {language === "ru" ? "Ваш общий бюджет" : "Your shared budget"}</div><h1>{inviteToken ? t("joinTitle") : t("welcome")}</h1><p className="login-description">{inviteToken ? t("joinText") : t("welcomeText")}</p>
@@ -407,12 +498,13 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
   }
 
   return <div className="app-shell">
+    <a href="#main-content" className="skip-link">{language === "ru" ? "К основному содержанию" : "Skip to main content"}</a>
     <aside className="sidebar">{brand}<div className="family-picker"><label className="small muted" htmlFor="family-select">{t("family")}</label><select id="family-select" value={familyId} onChange={event => event.target.value === "__create__" ? setDialog({ kind: "create" }) : setFamilyId(event.target.value)}>{demo ? <option value="demo-family">{language === "ru" ? "Наш семейный бюджет" : "Our family budget"}</option> : families.map(item => <option key={item._id} value={item._id}>{item.name}</option>)}{!families.length && !demo && <option value="">—</option>}<option value="__create__">＋ {t("newFamily")}</option></select></div>
       <nav className="main-nav" aria-label={t("mobileNav")}>{navItems.map(({ tab: item, icon: Icon }) => <button key={item} className={tab === item ? "nav-item active" : "nav-item"} aria-current={tab === item ? "page" : undefined} onClick={() => setTab(item)}><Icon size={19} /><span>{t(item)}</span>{tab === item && <span className="nav-dot" />}</button>)}</nav>
       <div className="sidebar-bottom"><button className="quiet-button create-family-link" onClick={() => setDialog({ kind: "create" })}><Plus size={16} />{t("newFamily")}</button><div className="user-profile"><button type="button" className="profile-avatar-button" aria-label={t("editProfile")} title={t("editProfile")} onClick={() => setProfileOpen(true)}><ProfileAvatar name={user.name} src={demo ? demoAvatar : avatarUrl(user.id, user.avatarVersion)}/></button><div><strong>{user.name}</strong><span className="tiny muted">{t(role)}</span></div><button className="icon-button" aria-label={t("signOut")} onClick={() => void logout()}><LogOut size={16} /></button></div></div>
     </aside>
     <div className="app-content"><header className="topbar"><div className="breadcrumb"><span>{demo ? t("family") : family?.name || t("family")}</span><ChevronRight size={14} /><strong>{t(tab)}</strong></div>{themeControls}</header>
-    <main className="workspace">
+    <main className="workspace" id="main-content" tabIndex={-1}>
       {!demo && <section className="offline-banner" aria-live="polite">
         <div><strong>{offline ? t("offlineMode") : offlineAccount ? t("offlineReady") : t("offlineAvailable")}</strong>
         <p className="small muted">{offline ? t(offlineAccount ? "offlineStale" : "offlineReadOnly") : offlineAccount ? t("offlineReadyHelp") : t("offlineTrustHelp")}</p>
@@ -421,17 +513,18 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
       </section>}
       {!demo && offlineAccount && offlineAccount.queue.some(op => op.status === "blocked") && <section className="offline-conflicts" role="alert">
         <strong>{t("queueBlocked")}</strong><p className="small muted">{t("conflictHelp")}</p>
-        {offlineAccount.queue.filter(op => op.status === "blocked").map(op => <div className="offline-conflict" key={op.id}><div><strong>{op.label}</strong><p className="small">{t(op.error || "conflict")}</p><details><summary>{t("changeDetails")}</summary><pre>{JSON.stringify(op.body, null, 2)}</pre></details></div><button className="button secondary" onClick={() => void discardBlocked(op.id)}>{t("discardChange")}</button></div>)}
+        {offlineAccount.queue.filter(op => op.status === "blocked").map(op => <div className="offline-conflict" key={op.id}><div><strong>{offlineAccount.families.some(f=>f._id===op.familyId) ? op.label : t("familyNotFound")}</strong><p className="small">{t(op.error || "conflict")}</p>{offlineAccount.families.some(f=>f._id===op.familyId) && <details><summary>{t("changeDetails")}</summary><pre>{JSON.stringify(op.body, null, 2)}</pre></details>}</div><button className="button secondary" onClick={() => void discardBlocked(op.id)}>{t("discardChange")}</button></div>)}
       </section>}
+      {onlineMarker && !demo && <section className="offline-conflicts" role="alert"><p>{t("operationPending")}</p><button className="button secondary" disabled={onlineChecking || offline} onClick={() => void resolveOnlinePending()}>{t("verifyOperation")}</button> <button className="quiet-button" disabled={onlineChecking || offline || onlineInFlight.current} onClick={() => void resolveOnlinePending(true)}>{t("reviewOperation")}</button></section>}
       {demo && <div className="demo-banner"><CircleHelp size={16} /><span>{t("demo")}</span><Link href="/">{t("backLogin")}</Link></div>}{errorBox}
       {inviteToken && <section className="join-card"><Users size={24} /><div><h3>{t("joinTitle")}</h3><p className="small muted">{t("joinText")} ({user.email})</p></div><button className="button primary" disabled={joinBusy} onClick={() => void joinFamily()}>{joinBusy ? <LoaderCircle size={16} className="spinner" /> : <Plus size={16} />}{t("acceptInvite")}</button><button className="quiet-button" onClick={() => { setInviteToken(""); window.history.replaceState(null, "", "/"); }}>{t("declineInvite")}</button></section>}
       {!familyId ? <section className="onboarding"><span className="empty-icon"><Home size={30} /></span><h1>{t("createFamily")}</h1><p>{t("createText")}</p><button className="button primary" onClick={() => setDialog({ kind: "create" })}><Plus size={17} />{t("createFamily")}</button></section> : <>
-      <div className="page-heading"><div><div className="eyebrow">{language === "ru" ? "Всё под контролем" : "A clear view"}</div><h1>{tab === "overview" ? t("thisMonth") : t(tab)}</h1></div><div className="heading-actions">{["overview", "expenses", "budgets"].includes(tab) && <label className="month-picker"><span className="sr-only">{t("thisMonth")}</span><input type="month" value={month} min="2000-01" max="2099-12" onChange={event => { if (/^20\d{2}-(0[1-9]|1[0-2])$/.test(event.target.value)) { followCurrentPeriod.current = event.target.value === budgetMonthForDate(todayLocal(), startDay); setMonth(event.target.value); } }} /></label>}{(tab === "plans" ? canManagePlans(role) : canAdd(role)) && <button className="button primary" disabled={!snapshot} onClick={() => setDialog(tab === "plans" ? { kind: "plan" } : { kind: "expense" })}><Plus size={17} />{t(tab === "plans" ? "addPlan" : "addExpense")}</button>}</div></div>
+      <div className="page-heading"><div><div className="eyebrow">{language === "ru" ? "Всё под контролем" : "A clear view"}</div><h1>{tab === "overview" ? t("thisMonth") : t(tab)}</h1></div><div className="heading-actions">{["overview", "expenses", "budgets"].includes(tab) && <label className="month-picker"><span className="sr-only">{t("thisMonth")}</span><input type="month" value={month} min="1999-12" max="2099-12" onChange={event => { if (/^(1999-12|20\d{2}-(0[1-9]|1[0-2]))$/.test(event.target.value)) { followCurrentPeriod.current = event.target.value === budgetMonthForDate(todayLocal(), startDay); setMonth(event.target.value); } }} /></label>}{(tab === "plans" ? canManagePlans(role) : canAdd(role)) && <button className="button primary" disabled={!snapshot} onClick={() => setDialog(tab === "plans" ? { kind: "plan" } : { kind: "expense" })}><Plus size={17} />{t(tab === "plans" ? "addPlan" : "addExpense")}</button>}</div></div>
       {["overview", "expenses", "budgets"].includes(tab) && <div className="period-toolbar"><span className="small muted">{periodDate(period.start)} — {periodDate(period.end)}</span>{month !== budgetMonthForDate(todayLocal(), startDay) && <button className="text-button" onClick={() => { followCurrentPeriod.current = true; setMonth(budgetMonthForDate(todayLocal(), startDay)); }}>{t("currentPeriod")}</button>}</div>}
-      {!snapshot ? <div className="loading-panel"><LoaderCircle className="spinner" /><p>{t(offline ? "offlineNoSnapshot" : "loading")}</p><button className="button secondary" disabled={loading} onClick={() => void reload()}>{t("refresh")}</button></div> : <>
+      {!snapshot ? <div className="loading-panel"><LoaderCircle className="spinner" aria-hidden="true" /><p role="status">{t(offline ? "offlineNoSnapshot" : "loading")}</p><button className="button secondary" disabled={loading} onClick={() => void reload()}>{t("refresh")}</button></div> : <>
       {tab === "overview" && <>
         <div className="stats-grid"><section className="stat-card"><div className="stat-label"><span>{t("spent")}</span><ArrowUpRight size={17} /></div><div className="stat-value">{formatMoney(snapshot.totalMinor)}</div><span className="small muted">{snapshot.count} {t("operations")}</span></section><section className="stat-card"><div className="stat-label"><span>{t("monthBudget")}</span><Wallet size={17} /></div><div className={`stat-value ${!snapshot.budget ? "stat-placeholder" : ""}`}>{snapshot.budget ? formatMoney(snapshot.budget.totalMinor) : t("notSet")}</div>{canManage(role) ? <button className="stat-link" onClick={() => setDialog({ kind: "budget" })}>{snapshot.budget ? t("editBudget") : t("setBudget")}<ChevronRight size={13} /></button> : <span className="small muted">{t("perMonth")}</span>}</section><section className="stat-card remaining-card"><div className="stat-label"><span>{snapshot.budget && snapshot.committedMinor > snapshot.budget.totalMinor ? t("overBudget") : t("remaining")}</span><ArrowDownLeft size={17} /></div><div className="stat-value">{snapshot.budget ? formatMoney(Math.abs(snapshot.budget.totalMinor - snapshot.committedMinor)) : "—"}</div><span className="small muted">{snapshot.budget && snapshot.budget.totalMinor > 0 ? `${Math.round(snapshot.committedMinor / snapshot.budget.totalMinor * 100)}% ${t("used")}` : t("notSet")}</span></section></div>
-        {snapshot.scheduledMinor > 0 && <section className="scheduled-strip"><Repeat size={18} /><div><strong>{t("recurringThisPeriod")}: {formatMoney(snapshot.scheduledMinor)}</strong><p className="small muted">{t("recurringIncluded")}</p></div><button className="text-button" onClick={() => setTab("plans")}>{t("plans")}<ChevronRight size={14} /></button></section>}
+        {snapshot.scheduledMinor > 0 && <section className="scheduled-strip"><Repeat size={18} /><div><strong>{t("recurringThisPeriod")}: {formatMoney(snapshot.scheduledMinor)}</strong><p className="small muted">{t("recordedExpenses")}: {formatMoney(snapshot.manualMinor)}</p><p className="small muted">{t("recurringIncluded")}</p></div><button className="text-button" onClick={() => setTab("plans")}>{t("plans")}<ChevronRight size={14} /></button></section>}
         <div className="dashboard-grid"><section className="panel category-panel"><div className="panel-heading"><h2>{snapshot.budget ? t("limits") : t("breakdown")}</h2><Wallet size={17} className="muted" /></div>{categories.filter(category => (snapshot.committedCategoryTotals[category] || 0) > 0 || (snapshot.budget?.categoryLimits[category] || 0) > 0).map(category => {
           const value = snapshot.committedCategoryTotals[category] || 0;
           const limit = snapshot.budget?.categoryLimits[category] || 0;
@@ -444,7 +537,7 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
       {tab === "budgets" && <section className="panel cycle-panel"><div><h2>{t("cycleSettings")}</h2><p className="cycle-day">{startDay} <span className="small muted">{t("monthlyDay")}</span></p><p className="small muted">{t("cycleDescription")}</p></div>{canManage(role) && <button className="button secondary" onClick={() => setDialog({ kind: "settings" })}><Pencil size={16} />{t("changeCycle")}</button>}</section>}
       {tab === "budgets" && <section className="panel full-panel"><div className="panel-heading"><h2>{t("monthBudget")}</h2>{canManage(role) && <button className="button secondary" onClick={() => setDialog({ kind: "budget" })}><Pencil size={16} />{t("setBudget")}</button>}</div><div className="budget-summary"><div><span className="muted">{t("totalBudget")}</span><strong>{snapshot.budget ? formatMoney(snapshot.budget.totalMinor) : t("notSet")}</strong></div><div><span className="muted">{t("spent")}</span><strong>{formatMoney(snapshot.totalMinor)}</strong></div></div><p className="small muted">{canManage(role) ? t("budgetHelp") : t("readOnlyBudget")}</p>{snapshot.budget?.inheritedFromMonth && <p className="small muted">{t("inheritedBudget")}: {snapshot.budget.inheritedFromMonth}</p>}<div className="budget-category-grid">{categories.map(category => <div className="budget-category-card" key={category}><span className={`category-symbol category-${category}`}><CategoryIcon category={category} /></span><div><strong>{t(category)}</strong><span className="small muted">{t("spent")}: {formatMoney(snapshot.committedCategoryTotals[category] || 0)}</span></div><span>{snapshot.budget?.categoryLimits[category] ? formatMoney(snapshot.budget.categoryLimits[category]!) : "—"}</span></div>)}</div></section>}
       {tab === "plans" && <PaymentPlans plans={snapshot.plans} currency={snapshot.family.currency} language={language} role={role} onAdd={() => setDialog({ kind: "plan" })} onEdit={plan => setDialog({ kind: "plan", plan })} onCancel={plan => setDialog({ kind: "cancelPlan", plan })} />}
-      {tab === "family" && <><section className="panel full-panel"><div className="panel-heading"><h2>{t("members")}</h2>{canManage(role) && <button className="button primary" onClick={() => setDialog({ kind: "invite" })}><Plus size={16} />{t("invite")}</button>}</div><div className="members-list">{family?.members.map(member => <div className="member-row" key={member.userId}><ProfileAvatar name={member.userId === user.id ? user.name : member.name} src={demo && member.userId === user.id ? demoAvatar : avatarUrl(member.userId, member.avatarVersion)}/><div className="member-info"><strong>{member.userId === user.id ? user.name : member.name}</strong><span className="small muted">{member.email}</span><span className="tiny muted">{t(`${member.role}Help`)}</span></div>{canChangeMember(role, member.role) ? <div className="member-actions"><select aria-label={`${t("role")}: ${member.name}`} value={member.role} disabled={memberBusy === member.userId || demo} onChange={event => void changeMember(member.userId, event.target.value as Exclude<Role, "owner">)}>{(role === "owner" ? ["admin", "contributor", "viewer"] : ["contributor", "viewer"]).map(item => <option key={item} value={item}>{t(item)}</option>)}</select><button className="icon-button" aria-label={`${t("revoke")}: ${member.name}`} disabled={memberBusy === member.userId} onClick={() => setDialog({ kind: "removeMember", userId: member.userId, name: member.name })}><Trash2 size={16} /></button></div> : <span className="role-badge"><ShieldCheck size={13} />{t(member.role)}</span>}</div>)}</div></section>{snapshot.invitations.length > 0 && <section className="panel full-panel pending-panel"><h2>{t("pendingInvites")}</h2>{snapshot.invitations.map(invitation => <div className="member-row" key={invitation._id}><div className="member-info"><strong>{invitation.email}</strong><span className="small muted">{t(invitation.role)} · {t("expires")} {displayDate(invitation.expiresAt.slice(0, 10))}</span></div>{(role === "owner" || invitation.role !== "admin") && <button className="button secondary" disabled={memberBusy === invitation._id} onClick={async () => { if (offline) { setError("onlineOnly"); return; } setMemberBusy(invitation._id); try { await api(`families/${familyId}/invitations/${invitation._id}`, "DELETE"); await reload(); } catch (issue) { setError(issue instanceof ApiError ? issue.code : "connectionError"); } finally { setMemberBusy(""); } }}>{t("revoke")}</button>}</div>)}</section>}</>}
+      {tab === "family" && <><section className="panel full-panel"><div className="panel-heading"><h2>{t("members")}</h2>{canManage(role) && <button className="button primary" onClick={() => setDialog({ kind: "invite" })}><Plus size={16} />{t("invite")}</button>}</div><div className="members-list">{family?.members.map(member => <div className="member-row" key={member.userId}><ProfileAvatar name={member.userId === user.id ? user.name : member.name} src={demo && member.userId === user.id ? demoAvatar : avatarUrl(member.userId, member.avatarVersion)}/><div className="member-info"><strong>{member.userId === user.id ? user.name : member.name}</strong><span className="small muted">{member.email}</span><span className="tiny muted">{t(`${member.role}Help`)}</span></div>{canChangeMember(role, member.role) ? <div className="member-actions"><select aria-label={`${t("role")}: ${member.name}`} value={member.role} disabled={memberBusy === member.userId || demo} onChange={event => void changeMember(member.userId, event.target.value as Exclude<Role, "owner">)}>{(role === "owner" ? ["admin", "contributor", "viewer"] : ["contributor", "viewer"]).map(item => <option key={item} value={item}>{t(item)}</option>)}</select><button className="icon-button" aria-label={`${t("revoke")}: ${member.name}`} disabled={memberBusy === member.userId} onClick={() => setDialog({ kind: "removeMember", userId: member.userId, name: member.name })}><Trash2 size={16} /></button></div> : <span className="role-badge"><ShieldCheck size={13} />{t(member.role)}</span>}</div>)}</div></section>{snapshot.invitations.length > 0 && <section className="panel full-panel pending-panel"><h2>{t("pendingInvites")}</h2>{snapshot.invitations.map(invitation => <div className="member-row" key={invitation._id}><div className="member-info"><strong>{invitation.email}</strong><span className="small muted">{t(invitation.role)} · {t("expires")} {displayDate(invitation.expiresAt.slice(0, 10))}</span></div>{(role === "owner" || invitation.role !== "admin") && <button className="button secondary" disabled={memberBusy === invitation._id} onClick={async () => { if (offline) { setError("onlineOnly"); return; } setMemberBusy(invitation._id); try { await api(`families/${familyId}/invitations/${invitation._id}`, "DELETE",undefined,user.id); await reload(); } catch (issue) { setError(issue instanceof ApiError ? issue.code : "connectionError"); } finally { setMemberBusy(""); } }}>{t("revoke")}</button>}</div>)}</section>}</>}
       {tab === "history" && <section className="panel full-panel"><div className="panel-heading"><h2>{t("activity")}</h2><History size={19} className="muted" /></div>{!snapshot.activity.length ? <p className="muted">{t("noActivity")}</p> : <div className="activity-list">{snapshot.activity.map(activity => <div className="activity-row" key={activity._id}><span className="activity-dot" /><div><strong>{t(activity.action)}</strong><p>{activity.title}{activity.amountMinor !== undefined && ` · ${formatMoney(activity.amountMinor)}`}</p><span className="small muted">{activity.actorName} · {new Intl.DateTimeFormat(language === "ru" ? "ru-RU" : "en-GB", { dateStyle: "medium", timeStyle: "short" }).format(new Date(activity.at))}</span></div></div>)}</div>}</section>}
       <footer className="workspace-footer"><span className="small muted"><span className="status-dot" />{loading ? t("refreshing") : syncedAt ? `${t("sync")} ${syncedAt.toLocaleTimeString(language === "ru" ? "ru-RU" : "en-GB", { hour: "2-digit", minute: "2-digit" })}` : demo ? "ILS" : ""}</span><button className="quiet-button" disabled={loading} onClick={() => void reload()}><RefreshCw size={14} className={loading ? "spinner" : ""} />{t("refresh")}</button></footer>
       </>}
@@ -453,7 +546,8 @@ export default function BudgetApp({ authConfigured, initialMonth, demo = false }
     {profileOpen && <ProfileDialog user={user} language={language} initialAvatar={demo ? demoAvatar : undefined} onClose={() => setProfileOpen(false)} onSave={async (name, avatar) => {
       if (demo) { setUser({...user, name}); if (avatar !== undefined) setDemoAvatar(avatar || ""); return; }
       if (offline) throw new ApiError("onlineOnly", 503);
-      const result = await api<{ user: Person }>("profile", "PATCH", { name, ...(avatar !== undefined ? { avatar } : {}) });
+      const result = await api<{ user: Person }>("profile", "PATCH", { name, ...(avatar !== undefined ? { avatar } : {}) },user.id);
+      if (userRef.current?.id!==user.id) throw new ApiError("signInRequired",401);
       updateUser(result.user);
       const updateFamily = (item: Family) => ({ ...item, members: item.members.map(member => member.userId === user.id ? { ...member, name: result.user.name, avatarVersion: result.user.avatarVersion } : member) });
       setFamilies(items => items.map(updateFamily));
@@ -501,7 +595,7 @@ function BudgetDialog({ dialog, language, demo, user, snapshot, month, role, onC
       if ((dialog.kind === "plan" || dialog.kind === "cancelPlan") && !canManagePlans(role)) throw new ApiError("forbidden", 403);
       if (offline && ["create","invite","removeMember"].includes(dialog.kind)) throw new ApiError("onlineOnly", 503);
       if (dialog.kind === "create") {
-        const result = await api<{ family: Family }>("families", "POST", { name: String(form.get("name")), currency: String(form.get("currency")), budgetStartDay: cycleDay });
+        const result = await api<{ family: Family }>("families", "POST", { name: String(form.get("name")), currency: String(form.get("currency")), budgetStartDay: cycleDay }, user.id);
         await onSaved(result.family._id); onClose(); return;
       }
       if (!family) return;
@@ -524,11 +618,11 @@ function BudgetDialog({ dialog, language, demo, user, snapshot, month, role, onC
       } else if (dialog.kind === "settings") {
         await saveFinancial(`${base}/settings`, "PUT", { budgetStartDay: cycleDay, revision: family.settingsRevision ?? 0 }, t("cycleSettings"));
       } else if (dialog.kind === "invite") {
-        const result = await api<{ token: string }>(`${base}/invitations`, "POST", { email: String(form.get("email")).trim().toLowerCase(), role: String(form.get("role")) });
+        const result = await api<{ token: string }>(`${base}/invitations`, "POST", { email: String(form.get("email")).trim().toLowerCase(), role: String(form.get("role")) },user.id);
         setLink(`${window.location.origin}/?invite=${result.token}`); await onSaved(); return;
       } else if (dialog.kind === "deleteExpense") {
         await saveFinancial(`${base}/expenses/${dialog.expense._id}`, "DELETE", { revision: dialog.expense.revision }, dialog.expense.title);
-      } else if (dialog.kind === "removeMember") { await api(`${base}/members/${dialog.userId}`, "DELETE"); }
+      } else if (dialog.kind === "removeMember") { await api(`${base}/members/${dialog.userId}`, "DELETE",undefined,user.id); }
       await onSaved(); onClose();
     } catch (issue) { setError(issue instanceof ApiError ? issue.code : issue instanceof Error && ["invalidAmount", "categoryBudgetExceeded", "invalidPlan"].includes(issue.message) ? issue.message : "connectionError"); }
     finally { setBusy(false); }

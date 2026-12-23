@@ -1,3 +1,4 @@
+import { secureUuid } from "./web-compat.mjs";
 import { canAdd, canEdit, canManage, canManagePlans, budgetSchema, cancelPlanSchema, expenseSchema, planSchema, revisionSchema, settingsSchema, updateExpenseSchema, updatePlanSchema, type Expense, type Family, type InstallmentPlan, type MonthBudget, type Person, type RawSnapshot } from "./domain.ts";
 
 export type Operation = { id: string; userId: string; familyId: string; path: string; method: "POST" | "PATCH" | "PUT" | "DELETE"; body: Record<string, unknown>; createdAt: string; label: string; status: "pending" | "sent" | "blocked"; error?: string };
@@ -6,7 +7,7 @@ export const MAX_OFFLINE_AGE = 7 * 24 * 60 * 60 * 1000;
 export function canRestore(account: Account | undefined, now = Date.now()) {
   return Boolean(account && account.verifiedAt <= now && now - account.verifiedAt < MAX_OFFLINE_AGE);
 }
-export function operationFor(userId: string, path: string, method: string, body: unknown, label: string, id = crypto.randomUUID(), createdAt = new Date().toISOString()): Operation | null {
+export function operationFor(userId: string, path: string, method: string, body: unknown, label: string, id = secureUuid(), createdAt = new Date().toISOString()): Operation | null {
   const parts = path.split("/");
   const [root, familyId, resource, target] = parts;
   if (root !== "families" || !familyId || parts.length > 4) return null;

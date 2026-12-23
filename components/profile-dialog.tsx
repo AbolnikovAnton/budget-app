@@ -8,7 +8,7 @@ import { AVATAR_SIZE, AVATAR_SOURCE_MAX_BYTES, AVATAR_SOURCE_MAX_PIXELS, AVATAR_
 
 export function ProfileAvatar({ name, src, className = "" }: { name: string; src?: string; className?: string }) {
   const [failed, setFailed] = useState("");
-  return <span className={`avatar ${className}`}>{src && src !== failed ? <img src={src} alt="" onError={() => setFailed(src)} /> : name.trim()[0]?.toUpperCase() || "?"}</span>;
+  return <span className={`avatar ${className}`} aria-hidden="true">{src && src !== failed ? <img src={src} alt="" onError={() => setFailed(src)} /> : name.trim()[0]?.toUpperCase() || "?"}</span>;
 }
 
 function renderCrop(image: HTMLImageElement, canvas: HTMLCanvasElement, zoom: number, x: number, y: number) {
@@ -53,7 +53,16 @@ export default function ProfileDialog({ user, language, initialAvatar, onClose, 
   const drag = useRef<{ x: number; y: number; startX: number; startY: number } | null>(null);
   const oldAvatar = initialAvatar || avatarUrl(user.id, user.avatarVersion);
 
-  useEffect(() => { dialog.current?.showModal(); return () => { generation.current++; }; }, []);
+  useEffect(() => {
+    const previouslyFocused = document.activeElement;
+    const element = dialog.current;
+    element?.showModal();
+    return () => {
+      generation.current++;
+      if (element?.open) element.close();
+      if (previouslyFocused instanceof HTMLElement && previouslyFocused.isConnected) previouslyFocused.focus();
+    };
+  }, []);
   useEffect(() => { if (image && canvas.current) { try { renderCrop(image, canvas.current, zoom, position.x, position.y); } catch { setError("invalidAvatar"); } } }, [image, zoom, position]);
 
   async function selectFile(file?: File) {
@@ -104,7 +113,7 @@ export default function ProfileDialog({ user, language, initialAvatar, onClose, 
         <ProfileAvatar name={name} src={!remove && !image ? oldAvatar : undefined} className="profile-preview-avatar"/>
         <div className="profile-photo-actions">
           <button type="button" className="button secondary" onClick={() => input.current?.click()} disabled={busy || loading}><Camera size={16}/>{t("choosePhoto")}</button>
-          <input ref={input} type="file" accept="image/*" className="sr-only" aria-label={t("choosePhoto")} onChange={e => { const f=e.currentTarget.files?.[0]; e.currentTarget.value=""; void selectFile(f); }} disabled={busy || loading}/>
+          <input ref={input} type="file" accept="image/*" hidden tabIndex={-1} aria-label={t("choosePhoto")} onChange={e => { const f=e.currentTarget.files?.[0]; e.currentTarget.value=""; void selectFile(f); }} disabled={busy || loading}/>
           {(oldAvatar || image) && !remove && <button type="button" className="quiet-button" disabled={busy || loading} onClick={() => { generation.current++; setRemove(true); setImage(null); }}>{t("removePhoto")}</button>}
         </div>
       </div>
@@ -112,7 +121,7 @@ export default function ProfileDialog({ user, language, initialAvatar, onClose, 
       {image && <section className="crop-editor" aria-label={t("cropPhoto")}>
         <h3>{t("cropPhoto")}</h3>
         <p className="small muted">{t("cropHelp")}</p>
-        <canvas width={256} height={256} ref={canvas} className="crop-canvas" aria-label={t("cropPhoto")}
+        <canvas width={256} height={256} ref={canvas} className="crop-canvas" role="img" aria-label={language === "ru" ? "Предпросмотр обрезки фотографии" : "Photo crop preview"}
           onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); drag.current={x:e.clientX,y:e.clientY,startX:position.x,startY:position.y}; }} onPointerMove={move}
           onPointerUp={() => { drag.current=null; }} onPointerCancel={() => { drag.current=null; }}/>
         <label className="field crop-slider"><span>{t("photoZoom")}</span><input type="range" min={1} max={4} step={.05} value={zoom} onChange={e => setZoom(+e.target.value)}/></label>

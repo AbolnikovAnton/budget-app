@@ -1,4 +1,5 @@
 import type { Account } from "./offline.ts";
+import { isAccount, isId } from "./validation.mjs";
 
 const DB_NAME = "vmeste-offline-v1";
 const STORE = "state";
@@ -22,8 +23,17 @@ async function get<T>(key: string): Promise<T | undefined> {
     tx.oncomplete = () => db.close(); tx.onabort = () => { db.close(); reject(tx.error); };
   });
 }
-export const readAccount = (id: string) => get<Account>(accountKey(id));
-export const activeId = () => get<string>("active");
+export async function readAccount(id: string): Promise<Account | undefined> {
+  const value = await get<unknown>(accountKey(id));
+  if (value === undefined) return undefined;
+  if (!isAccount(value,id)) throw new Error("offlineStorage");
+  return value;
+}
+export async function activeId(): Promise<string | undefined> {
+  const id = await get<unknown>("active");
+  if (id !== undefined && !isId(id)) throw new Error("offlineStorage");
+  return id;
+}
 export async function readActive() { const id = await activeId(); return id ? readAccount(id) : undefined; }
 export async function changeAccount(id: string, change: (current: Account | undefined) => Account | undefined, activate = false, requireActive = false): Promise<Account | undefined> {
   const db = await database();
@@ -34,7 +44,9 @@ export async function changeAccount(id: string, change: (current: Account | unde
     const request = store.get(accountKey(id));
     request.onsuccess = () => {
       try {
+        if (request.result !== undefined && !isAccount(request.result,id)) throw new Error("offlineStorage");
         result = change(request.result);
+        if (result && !isAccount(result,id)) throw new Error("offlineStorage");
         if (result) store.put(result, accountKey(id)); else store.delete(accountKey(id));
         if (activate && result) store.put(id, "active");
         else if (!result) {

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/auth";
 import { database } from "@/lib/db";
-import { idSchema } from "@/lib/domain";
+import { idSchema, roles } from "@/lib/domain";
+import { takeRateLimit, type RateLimit } from "@/lib/rate-limit";
 import { AVATAR_MAX_BYTES } from "@/lib/avatar";
 import { Binary } from "mongodb";
 export const runtime = "nodejs";
@@ -14,8 +15,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     const { userId } = await params;
     if (!idSchema.safeParse(userId).success) return new NextResponse(null, { status: 404, headers });
     const db = await database();
+    if (!(await takeRateLimit(db.collection<RateLimit>("rateLimits"), session.user.id, "avatar"))) {
+      return new NextResponse(null, { status: 429, headers: { ...headers, "Retry-After": "60" } });
+    }
     if (userId !== session.user.id) {
-      const member = await db.collection("families").findOne({ $and: [{ "members.userId": session.user.id }, { "members.userId": userId }] }, { projection: { _id: 1 } });
+      const member = await db.collection("families").findOne({ $and: [{ members: { $elemMatch: { userId: session.user.id, role: { $in: [...roles] } } } }, { members: { $elemMatch: { userId, role: { $in: [...roles] } } } }] }, { projection: { _id: 1 } });
       if (!member) return new NextResponse(null, { status: 404, headers });
     }
     const doc = await db.collection<{ _id: string; avatar?: Binary | Buffer; avatarVersion?: string | null }>("users").findOne({ _id: userId }, { projection: { avatar: 1, avatarVersion: 1 } });

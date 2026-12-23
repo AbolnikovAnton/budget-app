@@ -1,0 +1,13 @@
+import type { Account, Operation } from "./offline.ts";
+import type { Family, Person, RawSnapshot } from "./domain.ts";
+export function isId(value: unknown): value is string;
+export function isPerson(value: unknown): value is Person;
+export function isFamily(value: unknown): value is Family;
+export function isSnapshot(value: unknown, familyId: string, userId: string): value is RawSnapshot;
+export function isExpensePage(value: unknown, familyId: string): boolean;
+export function isFamiliesResponse(value: unknown, expectedUser?: string): value is { user: Person; families: Family[] };
+export function isAcknowledgement(value: unknown, operationId: string): boolean;
+export function isReceiptStatus(value: unknown, operationId: string): boolean;
+export function isApiResponse(path: string, method: string, value: unknown, userId?: string, operationId?: string): boolean;
+export function isQueuedOperation(value: unknown, userId: string): value is Operation;
+export function isAccount(value: unknown, userId: string): value is Account;

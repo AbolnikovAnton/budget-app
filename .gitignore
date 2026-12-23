@@ -9,3 +9,7 @@ test-results/
 
 /public/sw.js
 /public/sync-runtime.mjs
+
+public/validation.mjs
+
+/public/web-compat.mjs

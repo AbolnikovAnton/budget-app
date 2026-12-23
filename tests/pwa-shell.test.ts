@@ -36,13 +36,14 @@ test("PWA installs public shell, renders offline, cleans old caches and never in
     return response;
   };
   await lifecycle("install");
-  assert.deepEqual(new Set(calls), new Set([origin + "/", origin + "/_next/static/app.js", origin + "/_next/static/app.css"]));
+  assert.deepEqual(new Set(calls), new Set([origin + "/", origin + "/_next/static/app.js", origin + "/_next/static/app.css", origin + "/fonts/manrope-variable.ttf"]));
   stores.set("vmeste-shell-old", new Map()); stores.set("unrelated-cache", new Map());
   await lifecycle("activate");
   assert.equal(stores.has("vmeste-shell-old"), false); assert.equal(stores.has("unrelated-cache"), true);
   online = false;
   assert.equal(await (await request("/")!)!.text(), shell);
   assert.equal(await (await request("/_next/static/app.js", "cors")!)!.text(), "static asset");
+  assert.equal(await (await request("/fonts/manrope-variable.ttf", "cors")!)!.text(), "static asset");
   assert.equal(request("/?invite=secret"), undefined);
   assert.equal(request("/api/auth/session", "cors"), undefined);
   assert.equal(request("/api/budget/families", "cors"), undefined);

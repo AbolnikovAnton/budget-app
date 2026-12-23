@@ -2,11 +2,12 @@ import { runSync } from "/sync-runtime.mjs";
 /* Public shell only. Never intercept OAuth, authenticated API, avatar, or invitation requests. */
 const CACHE = "vmeste-shell-__BUILD__";
 const SHELL = "/";
-const staticAsset = url => url.origin === self.location.origin && (url.pathname.startsWith("/_next/static/") || url.pathname.startsWith("/icons/") || url.pathname === "/manifest.webmanifest");
+const staticAsset = url => url.origin === self.location.origin && (url.pathname.startsWith("/_next/static/") || url.pathname.startsWith("/icons/") || url.pathname === "/fonts/manrope-variable.ttf" || url.pathname === "/manifest.webmanifest");
 async function warmShell(response, cache) {
   if (!response.ok || response.redirected || !response.headers.get("content-type")?.includes("text/html")) throw new Error("shell unavailable");
   const html = await response.clone().text();
   const assets = [...new Set([...html.matchAll(/(?:src|href)="([^"]+)"/g)].map(match => new URL(match[1], self.location.origin)).filter(staticAsset).map(url => url.href))];
+  assets.push(new URL("/fonts/manrope-variable.ttf", self.location.origin).href);
   if (!assets.some(url => url.includes(".js"))) throw new Error("missing scripts");
   await Promise.all(assets.map(async url => {
     if (await cache.match(url)) return;

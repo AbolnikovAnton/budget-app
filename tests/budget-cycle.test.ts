@@ -63,3 +63,11 @@ test("monthly limits carry forward without mutating the old period or its revisi
   assert.equal(budgetForPeriod(previous, "2026-08"), null);
   assert.equal(budgetForPeriod(null, "2026-10"), null);
 });
+
+test("first allowed January 2000 expenses can be displayed in the preceding shifted cycle", () => {
+  const month = budgetMonthForDate("2000-01-01", 10);
+  assert.equal(month, "1999-12");
+  const period=budgetPeriod(month,10);
+  assert.equal(period.start,"1999-12-10");
+  assert.equal(period.end,"2000-01-09");
+});
