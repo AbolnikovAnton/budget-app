@@ -119,6 +119,13 @@ export const messages = {
   notFound: ["Запрошенные данные недоступны.", "The requested data is unavailable."],
   loginError: ["Не удалось войти. Попробуйте ещё раз или проверьте подключение Google.", "Sign-in failed. Please try again or check the Google setup."],
   filterNote: ["Итоги учитывают весь бюджетный период, включая автоматические платежи. Поиск применяется ко всем записям периода.", "Totals cover the full cycle, including automatic payments. Search applies to all entries in the cycle."],
+  editProfile: ["Редактировать профиль", "Edit profile"], displayName: ["Имя в приложении", "Display name"],
+  choosePhoto: ["Выбрать фото", "Choose photo"], removePhoto: ["Удалить фото", "Remove photo"],
+  cropPhoto: ["Обрезать фото", "Crop photo"], cropHelp: ["Перемещайте фото пальцем или мышью. Масштаб и позицию можно настроить ползунками.", "Drag the photo or use the sliders to adjust the crop."],
+  photoZoom: ["Масштаб", "Zoom"], photoHorizontal: ["По горизонтали", "Horizontal position"], photoVertical: ["По вертикали", "Vertical position"],
+  photoSizeHelp: ["Сохраняется только квадрат 160 × 160 в компактном WebP, до 12 КБ.", "Only a compact 160 × 160 WebP square, up to 12 KB, is saved."],
+  invalidAvatar: ["Не удалось обработать фото. Выберите обычное фото JPEG, PNG или WebP.", "Could not process this photo. Choose a JPEG, PNG or WebP photo."],
+  avatarTooLarge: ["Фото слишком большое (до 25 МБ и 45 Мп).", "Photo is too large (up to 25 MB and 45 MP)."],
   mobileNav: ["Основная навигация", "Main navigation"], perMonth: ["на месяц", "per month"],
 } as const;
 export type MessageKey = keyof typeof messages;

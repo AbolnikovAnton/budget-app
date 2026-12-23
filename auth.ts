@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { database } from "@/lib/db";
 
 interface UserDocument {
-  _id: string; googleSub: string; name: string; email: string; familyCount: number; createdAt: string;
+  _id: string; googleSub: string; name: string; email: string; displayName?: string; familyCount: number; createdAt: string;
 }
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
@@ -39,7 +39,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
         const user = await users.findOne({ googleSub });
         if (!user) throw new Error("userUnavailable");
         token.userId = user._id;
-        token.name = name;
+        token.name = user.displayName || user.name;
         token.email = email;
       }
       return token;

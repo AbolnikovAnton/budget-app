@@ -7,8 +7,8 @@ export type Category = typeof categories[number];
 export type Currency = typeof currencies[number];
 export type Role = typeof roles[number];
 export type Language = "ru" | "en";
-export interface Person { id: string; name: string; email: string }
-export interface Member { userId: string; name: string; email: string; role: Role }
+export interface Person { id: string; name: string; email: string; avatarVersion?: string | null }
+export interface Member { userId: string; name: string; email: string; role: Role; avatarVersion?: string | null }
 export interface Family { _id: string; name: string; currency: Currency; ownerId: string; members: Member[]; createdAt: string; accessRevision?: number; budgetStartDay?: number; settingsRevision?: number }
 export interface Expense {
   _id: string; familyId: string; title: string; amountMinor: number; date: string;

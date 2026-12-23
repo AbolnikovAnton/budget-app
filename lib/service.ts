@@ -9,10 +9,12 @@ import {
   memberSchema, revisionSchema, idSchema, expenseCursor, parseCursor,
   settingsSchema, planSchema, updatePlanSchema, cancelPlanSchema, todayLocal
 } from "./domain";
-import { ZodError } from "zod";
+import { ZodError, z } from "zod";
+import { normalizeAvatar } from "./avatar-server";
+import { AVATAR_MAX_DATA_URL } from "./avatar";
 
 interface Invitation extends InviteInfo { familyId: string; tokenHash: string; createdBy: string; consumedAt: string | null; revokedAt: string | null }
-interface UserDocument { _id: string; name: string; email: string; familyCount: number }
+interface UserDocument { _id: string; name: string; email: string; familyCount: number; displayName?: string; avatarVersion?: string | null; avatar?: Buffer }
 interface RateLimit { _id: string; count: number; expiresAt: Date }
 export class HttpError extends Error {
   constructor(public status: number, public code: string) { super(code); }
@@ -42,8 +44,11 @@ async function withFamily<T>(person: Person, familyId: string, operation: (c: Co
   const client = await mongoClient();
   return client.withSession(session => session.withTransaction(async () => {
     const { family, member } = await memberFamily(c, familyId, person, session);
+    // Re-read the profile inside the transaction so a concurrent profile update cannot be rolled back by a retry.
+    const latestProfile = await c.users.findOne({ _id: person.id }, { session, projection: { name: 1, displayName: 1, email: 1, avatarVersion: 1 } });
+    if (!latestProfile) fail(401, "signInRequired");
     // Serialize writes with permission changes. Retried transactions re-read membership.
-    await c.families.updateOne({ _id: familyId }, { $set: { "members.$[self].name": person.name, "members.$[self].email": person.email } }, {
+    await c.families.updateOne({ _id: familyId }, { $set: { "members.$[self].name": latestProfile.displayName || latestProfile.name, "members.$[self].email": latestProfile.email, "members.$[self].avatarVersion": latestProfile.avatarVersion ?? null } }, {
       session, arrayFilters: [{ "self.userId": person.id }]
     });
     // A real write is required even when name/email are unchanged.
@@ -75,15 +80,45 @@ async function verifyDataRevision(c: Collections, familyId: string, person: Pers
 
 export async function budgetService(person: Person, method: string, path: string[], url: URL, body?: unknown) {
   const c = await collections();
-  const user = await c.users.findOne({ _id: person.id });
+  const user = await c.users.findOne({ _id: person.id }, { projection: { name: 1, displayName: 1, email: 1, avatarVersion: 1 } });
   if (!user) fail(401, "signInRequired");
   // Use the current verified login profile; email-bound invitations follow this profile.
-  person = { id: user._id, name: user.name, email: user.email };
+  person = { id: user._id, name: user.displayName || user.name, email: user.email, avatarVersion: user.avatarVersion ?? null };
   const minute = Math.floor(Date.now() / 60_000);
   const rate = await c.rates.findOneAndUpdate({ _id: `${person.id}:${minute}` }, {
     $inc: { count: 1 }, $setOnInsert: { expiresAt: new Date((minute + 2) * 60_000) }
   }, { upsert: true, returnDocument: "after" });
   if ((rate?.count ?? 0) > 120) fail(429, "tooManyRequests");
+
+  if (path.length === 1 && path[0] === "profile" && method === "PATCH") {
+    const input = z.object({
+      name: z.string().trim().min(1).max(60),
+      avatar: z.string().max(AVATAR_MAX_DATA_URL).nullable().optional()
+    }).strict().parse(body);
+    let photo: Buffer | null | undefined;
+    if (input.avatar === null) photo = null;
+    else if (input.avatar !== undefined) {
+      try { photo = await normalizeAvatar(input.avatar); }
+      catch { fail(400, "invalidAvatar"); }
+    }
+    const version = photo === undefined ? person.avatarVersion ?? null : photo === null ? null : randomUUID();
+    const client = await mongoClient();
+    return client.withSession(session => session.withTransaction(async () => {
+      const changed = await c.users.updateOne({ _id: person.id }, {
+        $set: { displayName: input.name, ...(photo !== undefined ? { avatarVersion: version } : {}), ...(photo ? { avatar: photo } : {}) },
+        ...(photo === null ? { $unset: { avatar: "" } } : {})
+      }, { session });
+      if (!changed.matchedCount) fail(401, "signInRequired");
+      const saved = await c.users.findOne({ _id: person.id }, { session, projection: { displayName: 1, email: 1, avatarVersion: 1 } });
+      if (!saved) fail(401, "signInRequired");
+      const latestVersion = saved.avatarVersion ?? null;
+      await c.families.updateMany({ "members.userId": person.id }, {
+        $set: { "members.$[self].name": input.name, "members.$[self].avatarVersion": latestVersion },
+        $inc: { accessRevision: 1 }
+      }, { session, arrayFilters: [{ "self.userId": person.id }] });
+      return { user: { id: person.id, name: input.name, email: person.email, avatarVersion: latestVersion } };
+    }));
+  }
 
   if (path[0] === "families" && path.length === 1) {
     if (method === "GET") {
@@ -97,7 +132,7 @@ export async function budgetService(person: Person, method: string, path: string
         const updated = await c.users.updateOne({ _id: person.id, familyCount: { $lt: 5 } }, { $inc: { familyCount: 1 } }, { session });
         if (!updated.matchedCount) fail(400, "familyLimit");
         const family: Family = { _id: randomUUID(), ...input, ownerId: person.id,
-          members: [{ userId: person.id, name: person.name, email: person.email, role: "owner" }], createdAt: new Date().toISOString() };
+          members: [{ userId: person.id, name: person.name, email: person.email, avatarVersion: person.avatarVersion, role: "owner" }], createdAt: new Date().toISOString() };
         await c.families.insertOne(family, { session });
         await logActivity(c, person, family._id, "familyCreated", input.name, session);
         return { family };
@@ -117,7 +152,7 @@ export async function budgetService(person: Person, method: string, path: string
       if (!family) fail(404, "familyNotFound");
       if (!family.members.some(member => member.userId === person.id)) {
         if (family.members.length >= 20) fail(400, "memberLimit");
-        await c.families.updateOne({ _id: family._id }, { $push: { members: { userId: person.id, name: person.name, email: person.email, role: invite.role } }, $inc: { accessRevision: 1 } }, { session });
+        await c.families.updateOne({ _id: family._id }, { $push: { members: { userId: person.id, name: person.name, email: person.email, avatarVersion: person.avatarVersion, role: invite.role } }, $inc: { accessRevision: 1 } }, { session });
         await logActivity(c, person, family._id, "memberJoined", person.name, session);
       }
       await c.invitations.updateOne({ _id: invite._id, consumedAt: null }, { $set: { consumedAt: new Date().toISOString() } }, { session });

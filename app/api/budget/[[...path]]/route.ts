@@ -17,14 +17,15 @@ async function handle(request: NextRequest, context: Context) {
     }
     const session = await auth();
     if (!session?.user.id || !session.user.email) throw new HttpError(401, "signInRequired");
+    const { path = [] } = await context.params;
+    const maxBody = request.method === "PATCH" && path.length === 1 && path[0] === "profile" ? 20_000 : 16_384;
     let body: unknown;
     if (request.method !== "GET") {
-      if (Number(request.headers.get("content-length") || 0) > 16_384) throw new HttpError(413, "invalidInput");
+      if (Number(request.headers.get("content-length") || 0) > maxBody) throw new HttpError(413, "invalidInput");
       const raw = await request.text();
-      if (raw.length > 16_384) throw new HttpError(413, "invalidInput");
+      if (raw.length > maxBody) throw new HttpError(413, "invalidInput");
       try { body = JSON.parse(raw); } catch { throw new HttpError(400, "invalidInput"); }
     }
-    const { path = [] } = await context.params;
     const data = await budgetService({ id: session.user.id, name: session.user.name || session.user.email, email: session.user.email }, request.method, path, request.nextUrl, body);
     return NextResponse.json(data, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
