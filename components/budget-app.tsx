@@ -11,7 +11,7 @@ import {
 } from "@/lib/domain";
 import { translate } from "@/lib/i18n";
 import { demoRawSnapshot, demoUser } from "@/lib/demo";
-import { calculateSnapshot } from "@/lib/calculators";
+import { calculateSnapshot, paymentAmount, paymentDate } from "@/lib/calculators";
 import PaymentPlans from "@/components/payment-plans";
 import PlanFields from "@/components/plan-fields";
 import ProfileDialog, { ProfileAvatar } from "@/components/profile-dialog";
@@ -579,6 +579,20 @@ function BudgetDialog({ dialog, language, demo, user, snapshot, month, role, onC
   const expense = dialog.kind === "expense" ? dialog.expense : undefined;
   const plan = dialog.kind === "plan" ? dialog.plan : undefined;
   const family = snapshot?.family;
+  const [expenseAmount, setExpenseAmount] = useState(expense ? minorInput(expense.amountMinor) : "");
+  const [expenseDate, setExpenseDate] = useState(expense?.date || todayLocal());
+  const [installments, setInstallments] = useState(false);
+  const [installmentCount, setInstallmentCount] = useState("2");
+  const newExpense = dialog.kind === "expense" && !expense;
+  const installmentSelected = newExpense && installments;
+  let installmentPreview: { minimum: number; maximum: number; lastDate: string } | null = null;
+  if (installmentSelected) {
+    try {
+      const minor = toMinor(expenseAmount), count = Number(installmentCount);
+      if (count < 2) throw new Error("invalidPlan");
+      installmentPreview = { minimum: paymentAmount(minor, count, count - 1), maximum: paymentAmount(minor, count, 0), lastDate: paymentDate(expenseDate, count - 1) };
+    } catch { /* A preview requires a valid amount, count and date. */ }
+  }
   const heading = dialog.kind === "expense" ? t(expense ? "editExpense" : "addExpense") : dialog.kind === "plan" ? t(plan ? "editPlan" : "addPlan") : t({ budget: "monthBudget", settings: "cycleSettings", invite: "invite", create: "createFamily", deleteExpense: "deleteExpense", removeMember: "removeMember", cancelPlan: "cancelPlan" }[dialog.kind]);
   useEffect(() => {
     previouslyFocused.current = document.activeElement as HTMLElement;
@@ -603,7 +617,17 @@ function BudgetDialog({ dialog, language, demo, user, snapshot, month, role, onC
       if (dialog.kind === "expense") {
         const input = { title: String(form.get("title")), amountMinor: toMinor(String(form.get("amount"))), date: String(form.get("date")), category: String(form.get("category")), payerId: String(form.get("payer")), note: String(form.get("note") || ""), account: String(form.get("account") || "") };
         if (input.amountMinor <= 0) throw new Error("invalidAmount");
-        await saveFinancial(`${base}/expenses${expense ? `/${expense._id}` : ""}`, expense ? "PATCH" : "POST", { ...input, ...(expense ? { revision: expense.revision } : {}) }, input.title);
+        if (installmentSelected) {
+          if (!canManagePlans(role)) throw new ApiError("forbidden", 403);
+          const paymentCount = Number(form.get("installmentCount"));
+          const { amountMinor, date: firstDate, ...details } = input;
+          const installment = { ...details, totalMinor: amountMinor, firstDate, paymentCount };
+          if (paymentCount < 2 || !planSchema.safeParse(installment).success) throw new Error("invalidPlan");
+          // A purchase is either an ordinary expense or one payment schedule, never both.
+          await saveFinancial(`${base}/plans`, "POST", installment, input.title);
+        } else {
+          await saveFinancial(`${base}/expenses${expense ? `/${expense._id}` : ""}`, expense ? "PATCH" : "POST", { ...input, ...(expense ? { revision: expense.revision } : {}) }, input.title);
+        }
       } else if (dialog.kind === "budget") {
         const categoryLimits = Object.fromEntries(categories.map(category => [category, toMinor(String(form.get(category) || "0"))]));
         const totalMinor = toMinor(String(form.get("total") || "0"));
@@ -637,7 +661,11 @@ function BudgetDialog({ dialog, language, demo, user, snapshot, month, role, onC
     <form onSubmit={event => void submit(event)}>
       {dialog.kind === "plan" && <PlanFields plan={plan} family={family} user={user} language={language} />}
       {dialog.kind === "cancelPlan" && <><p>{dialog.plan.title}</p><p className="small muted">{t("cancelPlanHelp")}</p><label className="field"><span>{t("cancelFrom")}</span><input name="cancelledFrom" type="date" min={todayLocal()} max="2099-12-31" defaultValue={todayLocal()} required /></label></>}
-      {dialog.kind === "expense" && <><label className="field"><span>{t("title")}</span><input name="title" maxLength={100} required defaultValue={expense?.title || ""} placeholder={t("titlePlaceholder")} /></label><div className="form-grid">{moneyInput("amount", t("amount"), expense ? minorInput(expense.amountMinor) : "", true)}<label className="field"><span>{t("date")}</span><input type="date" name="date" min="2000-01-01" max="2099-12-31" required defaultValue={expense?.date || todayLocal()} /></label><label className="field"><span>{t("category")}</span><select name="category" defaultValue={expense?.category || "food"}>{categories.map(category => <option key={category} value={category}>{t(category)}</option>)}</select></label><label className="field"><span>{t("payer")}</span><select name="payer" defaultValue={expense?.payerId || user.id}>{family?.members.map(member => <option key={member.userId} value={member.userId}>{member.name}</option>)}{expense && !family?.members.some(member => member.userId === expense.payerId) && <option value={expense.payerId}>{t("removedPerson")}</option>}</select></label></div><label className="field"><span>{t("account")}</span><input name="account" maxLength={50} defaultValue={expense?.account || ""} placeholder={t("accountPlaceholder")} /></label><label className="field"><span>{t("note")}</span><textarea name="note" rows={3} maxLength={500} defaultValue={expense?.note || ""} /></label></>}
+      {dialog.kind === "expense" && <><label className="field"><span>{t("title")}</span><input name="title" maxLength={100} required defaultValue={expense?.title || ""} placeholder={t("titlePlaceholder")} /></label><div className="form-grid"><label className="field"><span>{t(installmentSelected ? "totalAmount" : "amount")}</span><div className="amount-input"><input name="amount" inputMode="decimal" value={expenseAmount} onChange={event => setExpenseAmount(event.target.value)} required placeholder="0.00" autoComplete="off" maxLength={12} /><span>{family?.currency || "ILS"}</span></div></label><label className="field"><span>{t(installmentSelected ? "firstPayment" : "date")}</span><input type="date" name="date" min="2000-01-01" max="2099-12-31" required value={expenseDate} onChange={event => setExpenseDate(event.target.value)} /></label><label className="field"><span>{t("category")}</span><select name="category" defaultValue={expense?.category || "food"}>{categories.map(category => <option key={category} value={category}>{t(category)}</option>)}</select></label><label className="field"><span>{t("payer")}</span><select name="payer" defaultValue={expense?.payerId || user.id}>{family?.members.map(member => <option key={member.userId} value={member.userId}>{member.name}</option>)}{expense && !family?.members.some(member => member.userId === expense.payerId) && <option value={expense.payerId}>{t("removedPerson")}</option>}</select></label></div><label className="field"><span>{t("account")}</span><input name="account" maxLength={50} defaultValue={expense?.account || ""} placeholder={t("accountPlaceholder")} /></label>
+        {newExpense && canManagePlans(role) && <><label className="field"><span>{t("plans")}</span><select name="paymentMode" value={installments ? "installments" : "single"} onChange={event => setInstallments(event.target.value === "installments")}><option value="single">{t("singlePayment")}</option><option value="installments">{t("installmentPurchase")}</option></select></label>
+          {installmentSelected && <><label className="field"><span>{t("paymentCount")}</span><input name="installmentCount" type="number" inputMode="numeric" min={2} max={600} step={1} required value={installmentCount} onChange={event => setInstallmentCount(event.target.value)} /></label>
+            <div className="cycle-preview" aria-live="polite">{installmentPreview && <><span className="small muted">{t("monthlyPayment")}</span><strong>{money(installmentPreview.minimum, family?.currency || "ILS", language)}{installmentPreview.minimum !== installmentPreview.maximum && ` – ${money(installmentPreview.maximum, family?.currency || "ILS", language)}`}</strong><span className="small muted">{t("endOfPayments")}: {dateLabel(installmentPreview.lastDate)}</span></>}<p className="small muted">{t("installmentPurchaseHelp")}</p></div></>}
+        </>}<label className="field"><span>{t("note")}</span><textarea name="note" rows={3} maxLength={500} defaultValue={expense?.note || ""} /></label></>}
       {dialog.kind === "budget" && <>{moneyInput("total", t("totalBudget"), snapshot?.budget ? minorInput(snapshot.budget.totalMinor) : "", true)}<h3 className="form-subheading">{t("categoryBudget")}</h3><div className="form-grid">{categories.map(category => <div key={category}>{moneyInput(category, t(category), minorInput(snapshot?.budget?.categoryLimits[category] || 0))}</div>)}</div><p className="small muted">{t("budgetHelp")}</p></>}
       {dialog.kind === "create" && <><p className="muted">{t("createText")}</p><label className="field"><span>{t("familyName")}</span><input name="name" maxLength={60} required placeholder={t("familyPlaceholder")} /></label><label className="field"><span>{t("currency")}</span><select name="currency" defaultValue="ILS">{currencies.map(currency => <option key={currency} value={currency}>{currency}</option>)}</select></label>{dayField}<p className="small muted">{t("shortMonthHelp")}</p></>}
       {dialog.kind === "settings" && <><p className="small muted">{t("cycleDescription")}</p>{dayField}<div className="cycle-preview"><strong>{dateLabel(preview.start)} — {dateLabel(preview.end)}</strong></div><p className="small muted">{t("shortMonthHelp")}</p><p className="small muted">{t("cycleChangeHelp")}</p></>}

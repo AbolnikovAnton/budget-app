@@ -68,6 +68,15 @@ try {
     const expenseButton=page.locator(".heading-actions button.primary");
     await expenseButton.click();
     await scan(page,width+" expense dialog");
+    const formDialog=page.getByRole("dialog",{name:"Add expense"});
+    await formDialog.getByRole("combobox",{name:"Payments",exact:true}).selectOption("installments");
+    await formDialog.getByRole("textbox",{name:/^Total amount/}).fill("367");
+    await formDialog.getByRole("spinbutton",{name:"Number of payments / months"}).fill("3");
+    assert(await formDialog.getByText("Monthly payment",{exact:true}).isVisible());
+    await scan(page,width+" installment purchase dialog");
+    await formDialog.getByRole("combobox",{name:"Payments",exact:true}).selectOption("single");
+    assert.equal(await formDialog.getByRole("spinbutton",{name:"Number of payments / months"}).count(),0);
+    assert.equal(await formDialog.getByRole("textbox",{name:/^Amount/}).inputValue(),"367");
     await page.keyboard.press("Tab");
     assert(await page.evaluate(()=>document.activeElement?.closest("dialog[open]")!==null),"dialog focus");
     await page.keyboard.press("Escape");

@@ -9,6 +9,7 @@ Stable IDs support traceability. Update this document, README, code and tests to
 | ACCESS-03 | Email-bound one-time invitation, expires after 7 days, revokable; revoked users cannot perform further server writes. | service.ts; integration checks |
 | MONEY-01 | Integer minimal units and exact deterministic sums, no partial history totals. | domain/installments/cycle tests |
 | MONEY-02 | Separate recorded expenses from scheduled obligations; combined amount is budget commitment and never indication of actual bank payment. | calculator tests; UI labels, README |
+| MONEY-05 | New purchase entry defaults to one ordinary expense. Owner/admin can select installments, enter the total, count (2–600) and first payment date; save exactly one existing payment plan, never an additional expense. Preview monthly amounts; existing ordinary expenses remain ordinary. | browser financial flow, role checks and installment tests |
 | MONEY-03 | Cycle starts on selected day (clamp in short months), Israel timezone, no deletion of past expenses or budgets. | budget-cycle tests |
 | MONEY-04 | Every financial mutation has explicit identity, idempotency and revision checks; ambiguous responses cannot imply success or invite accidental duplicate creation. | offline/online mutation and database integration |
 | PWA-01 | Installed app opens via icon, public app shell only caches; updated version activates after old windows close. | pwa-shell tests / browser smoke |

@@ -10,7 +10,7 @@ const server=spawn(process.execPath,["node_modules/next/dist/bin/next","start","
 const user={id:randomUUID(),name:"Synthetic",email:"synthetic@example.invalid"};
 const date=new Date().toISOString();
 const family={_id:randomUUID(),name:"Synthetic family",ownerId:user.id,currency:"ILS",budgetStartDay:1,members:[{userId:user.id,name:user.name,email:user.email,role:"owner"}],createdAt:date};
-const expenses=[],receipts=new Set(),attempts=[];
+const expenses=[],plans=[],receipts=new Set(),attempts=[];
 let mode="commit-and-lose", browser;
 try{
  let started=false;for(let i=0;i<60;i++){if(server.exitCode!==null)throw Error("Server exited");try{if((await fetch(origin+"/")).ok){started=true;break;}}catch{}await delay(500);} assert(started);
@@ -23,7 +23,7 @@ try{
   const req=route.request(),path=new URL(req.url()).pathname.replace("/api/budget/","");const headers=req.headers();
   const json=(data,status=200)=>route.fulfill({status,contentType:"application/json",body:JSON.stringify(data)});
   if(path==="families")return json({user,families:[family]});
-  if(path.endsWith("/snapshot"))return json({family,budgets:[],expenses,plans:[],activity:[],invitations:[],nextCursor:null,dataRevision:expenses.length});
+  if(path.endsWith("/snapshot"))return json({family,budgets:[],expenses,plans,activity:[],invitations:[],nextCursor:null,dataRevision:expenses.length+plans.length});
   if(path.startsWith("operations/")){assert.equal(headers["x-budget-user"],user.id);const id=path.split("/")[1];return json({acknowledgedOperation:receipts.has(id)?id:null});}
   if(path.endsWith("/expenses")&&req.method()==="POST"){
    assert.equal(headers["x-budget-user"],user.id);const id=headers["x-budget-operation"];assert.match(id,/^[0-9a-f-]{36}$/);attempts.push(id);
@@ -31,6 +31,12 @@ try{
    if(mode==="lose-before-commit"){mode="commit";return route.abort("failed");}
    if(!receipts.has(id)){expenses.push({_id:id,familyId:family._id,authorId:user.id,...input,revision:1,createdAt:date,updatedAt:date,deletedAt:null});receipts.add(id);}
    if(mode==="commit-and-lose"){mode="commit";return route.abort("failed");}
+   return json({acknowledgedOperation:id});
+  }
+  if(path.endsWith("/plans")&&req.method()==="POST"){
+   assert.equal(headers["x-budget-user"],user.id);const id=headers["x-budget-operation"];assert.match(id,/^[0-9a-f-]{36}$/);
+   const input=req.postDataJSON();
+   if(!receipts.has(id)){plans.push({_id:id,familyId:family._id,authorId:user.id,...input,revision:1,createdAt:date,updatedAt:date,cancelledFrom:null});receipts.add(id);}
    return json({acknowledgedOperation:id});
   }
   return json({error:"notFound"},404);
@@ -62,6 +68,28 @@ try{
  assert.equal(expenses.length,2);
  assert.equal(attempts[1],attempts[2],"same stable ID on actual browser retry");
  console.log("PASS: UI lost response, persistent marker after reload, receipt lookup without duplicate, same ID on retry and account-bound headers.");
+ await page.getByRole("button",{name:"Добавить расход",exact:true}).click();
+ const dialog=page.getByRole("dialog",{name:"Добавить расход"});
+ await dialog.getByRole("textbox",{name:"На что потратили"}).fill("Synthetic installment purchase");
+ await dialog.getByRole("textbox",{name:/^Сумма/}).fill("367");
+ await dialog.getByRole("combobox",{name:"Платежи",exact:true}).selectOption("installments");
+ await dialog.getByRole("spinbutton",{name:"Количество платежей / месяцев"}).fill("3");
+ await dialog.locator('input[name="date"]').fill("2026-12-31");
+ assert(await dialog.getByText("Ежемесячный платёж",{exact:true}).isVisible());
+ await dialog.getByRole("button",{name:"Сохранить",exact:true}).click();
+ await dialog.waitFor({state:"hidden"});
+ assert.equal(plans.length,1);
+ assert.equal(expenses.length,2,"installment does not create ordinary expense");
+ assert.equal(plans[0].totalMinor,36700); assert.equal(plans[0].paymentCount,3); assert.equal(plans[0].firstDate,"2026-12-31");
+ assert.equal(plans[0].title,"Synthetic installment purchase");
+ assert.equal(plans[0].payerId,user.id);
+ family.members[0].role="contributor";
+ family.ownerId=randomUUID();
+ family.members.push({userId:family.ownerId,name:"Another owner",email:"owner@example.invalid",role:"owner"});
+ await page.reload({waitUntil:"networkidle"});
+ await page.getByRole("button",{name:"Добавить расход",exact:true}).click();
+ assert.equal(await page.getByRole("dialog").getByRole("combobox",{name:"Платежи",exact:true}).count(),0);
+ console.log("PASS: owner purchase installments create exactly one plan; contributor cannot select installments.");
 }finally{
  await browser?.close();
  if(server.exitCode===null){server.kill();await Promise.race([once(server,"exit"),delay(3000)]);}

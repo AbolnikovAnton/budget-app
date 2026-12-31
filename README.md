@@ -45,6 +45,8 @@ Income tracking, bank synchronization, receipt handling, indefinite subscription
 
 ## Installments and recurring payments
 
+From **Add expense → Payments**, the owner or administrator can select **Pay in installments** instead of the default single payment, enter the total, number of months and first payment date, and preview the schedule. Saving creates one payment plan, not a second ordinary expense. Existing ordinary expenses are unchanged. Contributors retain their existing expense-only permissions.
+
 In **Payments → Add payment**, enter the total amount, number of payments/months, first payment date, category, and payer. For example, **₪3,600 over 12 months** schedules **₪300 per month**. For a fixed payment of ₪100 for six months, enter ₪600 and six payments.
 
 Each scheduled amount is automatically included in **Budget commitments** for its budget period, even if the scheduled date has not arrived. Do not record it again as an ordinary expense. The first date determines the payment day independently of the budget cycle start. After the final payment, scheduled amounts stop.
