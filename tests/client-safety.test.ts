@@ -83,3 +83,12 @@ test("corrupt durable state is preserved and not sent or silently replaced",asyn
   db.close();
  }
 });
+
+test("queued conversion validates exact plan fields, identifier, count and revision",()=>{
+ const conversion=operationFor(user.id,path+"/"+other,"POST",{title:"Conversion",totalMinor:36700,paymentCount:3,firstDate:"2026-12-31",category:"food",payerId:user.id,revision:1},"Conversion")!;
+ assert(isQueuedOperation(conversion,user.id));
+ for(const body of [{...conversion.body,revision:0},{...conversion.body,paymentCount:1},{...conversion.body,authorId:other},{...conversion.body,firstDate:"2099-12-31"}]){
+  assert.equal(isQueuedOperation({...conversion,body},user.id),false);
+ }
+ assert.equal(isQueuedOperation({...conversion,path:path+"/invalid"},user.id),false);
+});

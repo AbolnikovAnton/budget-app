@@ -1,5 +1,5 @@
 import { secureUuid } from "./web-compat.mjs";
-import { canAdd, canEdit, canManage, canManagePlans, budgetSchema, cancelPlanSchema, expenseSchema, planSchema, revisionSchema, settingsSchema, updateExpenseSchema, updatePlanSchema, type Expense, type Family, type InstallmentPlan, type MonthBudget, type Person, type RawSnapshot } from "./domain.ts";
+import { canAdd, canEdit, canManage, canManagePlans, budgetSchema, cancelPlanSchema, convertExpenseSchema, expenseSchema, planSchema, revisionSchema, settingsSchema, updateExpenseSchema, updatePlanSchema, type Expense, type Family, type InstallmentPlan, type MonthBudget, type Person, type RawSnapshot } from "./domain.ts";
 
 export type Operation = { id: string; userId: string; familyId: string; path: string; method: "POST" | "PATCH" | "PUT" | "DELETE"; body: Record<string, unknown>; createdAt: string; label: string; status: "pending" | "sent" | "blocked"; error?: string };
 export type Account = { user: Person; families: Family[]; snapshots: Record<string, RawSnapshot>; queue: Operation[]; verifiedAt: number };
@@ -14,6 +14,7 @@ export function operationFor(userId: string, path: string, method: string, body:
   let input: Record<string, unknown>;
   if (resource === "expenses") {
     if (method === "POST" && !target) input = expenseSchema.parse(body);
+    else if (method === "POST" && target) input = convertExpenseSchema.parse(body);
     else if (method === "PATCH" && target) input = updateExpenseSchema.parse(body);
     else if (method === "DELETE" && target) input = revisionSchema.parse(body);
     else return null;
@@ -35,8 +36,9 @@ function canProjectOperation(family: Family, expenses: Expense[], op: Operation,
   if (resource === "plans") return canManagePlans(role);
   if (resource === "budget" || resource === "settings") return canManage(role);
   if (resource !== "expenses") return false;
-  if (op.method === "POST") return canAdd(role);
+  if (op.method === "POST" && !target) return canAdd(role);
   const previous = expenses.find(item => item._id === target);
+  if (op.method === "POST" && target) return Boolean(previous && previous.revision === op.body.revision && canManagePlans(role));
   return Boolean(previous && canEdit(role, userId, previous.authorId));
 }
 export function canQueueOperation(account: Account, op: Operation) {
@@ -51,11 +53,25 @@ export function projectSnapshot(base: RawSnapshot, queue: Operation[], userId: s
   for (const op of queue) {
     if (op.familyId !== family._id || op.userId !== userId) continue;
     // Blocked changes remain visible in the queue, not in the official totals.
-    if (op.status === "blocked" || (op.status === "pending" && !canProjectOperation(family, expenses, op, userId))) break;
+    if (op.status === "blocked") break;
     const [, , resource, target] = op.path.split("/");
+    // A conversion may already be reflected in a refreshed snapshot before
+    // its acknowledgement is received. Do not block subsequent projections.
+    if (resource === "expenses" && op.method === "POST" && target &&
+      !expenses.some(item => item._id === target) && plans.some(item => item._id === op.id)) continue;
+    if (op.status === "pending" && !canProjectOperation(family, expenses, op, userId)) break;
     const { revision, ...fields } = op.body;
     if (resource === "expenses") {
-      if (op.method === "POST") {
+      if (op.method === "POST" && target) {
+        const previous = expenses.find(item => item._id === target && item.revision === revision);
+        // A refreshed snapshot may already contain the committed plan. Never
+        // project a second plan or remove a newer version of the expense.
+        if (previous && !plans.some(item => item._id === op.id)) {
+          expenses = expenses.filter(item => item._id !== target);
+          plans.unshift({ _id: op.id, familyId: family._id, ...fields, authorId: previous.authorId,
+            revision: 1, createdAt: op.createdAt, updatedAt: op.createdAt, cancelledFrom: null } as InstallmentPlan);
+        }
+      } else if (op.method === "POST") {
         if (!expenses.some(item => item._id === op.id)) expenses.unshift({ _id: op.id, familyId: family._id, ...fields, authorId: userId, revision: 1, createdAt: op.createdAt, updatedAt: op.createdAt, deletedAt: null } as Expense);
       } else {
         const previous = expenses.find(item => item._id === target && item.revision === revision);

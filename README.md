@@ -45,7 +45,7 @@ Income tracking, bank synchronization, receipt handling, indefinite subscription
 
 ## Installments and recurring payments
 
-From **Add expense → Payments**, the owner or administrator can select **Pay in installments** instead of the default single payment, enter the total, number of months and first payment date, and preview the schedule. Saving creates one payment plan, not a second ordinary expense. Existing ordinary expenses are unchanged. Contributors retain their existing expense-only permissions.
+From **Add expense → Payments**, the owner or administrator can select **Pay in installments** instead of the default single payment, enter the total, number of months and first payment date, and preview the schedule. Saving creates one payment plan, not a second ordinary expense. From **Edit expense**, an owner or administrator can also convert a previously recorded expense into installments. The original expense is retained as a soft-deleted record and replaced by one plan in the same transaction; previous budget totals can change. This works with the existing offline queue and retry protections. Contributors retain their existing expense-only permissions.
 
 In **Payments → Add payment**, enter the total amount, number of payments/months, first payment date, category, and payer. For example, **₪3,600 over 12 months** schedules **₪300 per month**. For a fixed payment of ₪100 for six months, enter ₪600 and six payments.
 
@@ -165,7 +165,7 @@ Official documentation: [Vercel environment variables](https://vercel.com/docs/e
 
 ## Verification and project status
 
-The [live app](https://family-budget-il.vercel.app/) is deployed to production. Google sign-in and the Atlas connection were confirmed on December 23, 2026. The latest verified functional revision passed [GitHub Actions](https://github.com/AbolnikovAnton/budget-app/actions/runs/51421295662); subsequent commits are documentation-only.
+The [live app](https://family-budget-il.vercel.app/) is deployed to production. Google sign-in and the Atlas connection were confirmed on December 23, 2026. The December 31 purchase-entry revision passed [GitHub Actions](https://github.com/AbolnikovAnton/budget-app/actions/runs/52962059910). Subsequent changes have their own CI runs.
 
 ```sh
 npm ci
@@ -185,7 +185,7 @@ npm run test:integration
 See the linked CI run for the complete automated workflow.
 
 - Type checking, production build and 53 automated tests passed, covering money, rounding, payment dates, budget periods, permissions, validation, offline queuing and idempotency.
-- 34 automated axe-core accessibility scans in Chromium found no violations; mobile layouts, keyboard interaction and avatar cropping were checked. Automated scans are not WCAG certification. Manual screen-reader and Safari/iOS verification remain open.
+- 36 automated axe-core accessibility scans in Chromium found no violations; mobile layouts, keyboard interaction and avatar cropping were checked. Automated scans are not WCAG certification. Manual screen-reader and Safari/iOS verification remain open.
 - A browser test simulates a lost response and restart, verifying that an expense is not duplicated during recovery.
 - Authenticated integration tests using synthetic accounts and a separate MongoDB replica set verified family isolation, four roles, revocation, transactions and duplicate prevention. They do not test Google's OAuth service itself or use real financial data.
 - On December 27, 2026, `npm audit --omit=dev` reported zero known dependency vulnerabilities in the deployed lockfile. This does not guarantee the absence of all security risks.

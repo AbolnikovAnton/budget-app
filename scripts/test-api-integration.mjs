@@ -79,6 +79,36 @@ try{
  const plan={title:"Synthetic plan",totalMinor:12000,paymentCount:12,firstDate:"2026-12-23",category:"bills",payerId:owner.id};
  await check(contributor,family+"/plans","POST",plan,403,{headers:{"X-Budget-Operation":randomUUID()}});
  await check(admin,family+"/plans","POST",plan,200,{headers:{"X-Budget-Operation":randomUUID()}});
+ const conversion={...plan,title:"Converted synthetic purchase",totalMinor:1200,paymentCount:3,payerId:contributor.id,revision:1};
+ const convertPath=family+"/expenses/"+op, convertId=randomUUID(), convertHeaders={"X-Budget-Operation":convertId};
+ await check(admin,convertPath,"POST",conversion,409);
+ await check(contributor,convertPath,"POST",conversion,403,{headers:{"X-Budget-Operation":randomUUID()}});
+ await check(viewer,convertPath,"POST",conversion,403,{headers:{"X-Budget-Operation":randomUUID()}});
+ await check(outsider,convertPath,"POST",conversion,404,{headers:{"X-Budget-Operation":randomUUID()}});
+ await check(admin,convertPath,"POST",{...conversion,paymentCount:1},400,{headers:{"X-Budget-Operation":randomUUID()}});
+ await check(admin,convertPath,"POST",{...conversion,revision:2},409,{headers:{"X-Budget-Operation":randomUUID()}});
+ assert.equal(await db.collection("expenses").countDocuments({_id:op,deletedAt:null}),1);
+ assert.equal((await check(admin,convertPath,"POST",conversion,200,{headers:convertHeaders})).acknowledgedOperation,convertId);
+ assert.equal((await check(admin,convertPath,"POST",conversion,200,{headers:convertHeaders})).acknowledgedOperation,convertId);
+ await check(admin,convertPath,"POST",{...conversion,totalMinor:1300},409,{headers:convertHeaders});
+ await check(admin,convertPath,"POST",conversion,404,{headers:{"X-Budget-Operation":randomUUID()}});
+ const converted=await db.collection("plans").findOne({_id:convertId,familyId});
+ assert.equal(converted.authorId,contributor.id); assert.equal(converted.totalMinor,1200); assert.equal(converted.paymentCount,3);
+ assert.equal(await db.collection("plans").countDocuments({_id:convertId}),1);
+ const deleted=await db.collection("expenses").findOne({_id:op,familyId});
+ assert(deleted.deletedAt); assert.equal(deleted.revision,2); assert.equal(deleted.amountMinor,1200);
+ assert.equal(await db.collection("activities").countDocuments({familyId,action:"expenseConverted",title:conversion.title}),1);
+ const afterConvert=await check(owner,family+"/snapshot");
+ assert(!afterConvert.expenses.some(e=>e._id===op)); assert(afterConvert.plans.some(p=>p._id===convertId));
+ // Concurrent different operation IDs cannot convert the same source twice.
+ const concurrent={...conversion,title:"Concurrent conversion",payerId:owner.id};
+ const racePath=family+"/expenses/"+ownerOp;
+ const raced=await Promise.all([randomUUID(),randomUUID()].map(async id=>{
+  const response=await fetch(origin+"/api/budget/"+racePath,{method:"POST",headers:{Cookie:cookies.get(owner.id),Origin:origin,"Content-Type":"application/json","X-Budget-User":owner.id,"X-Budget-Operation":id},body:JSON.stringify(concurrent)});
+  return response.status;
+ }));
+ assert.deepEqual(raced.sort(),[200,404]);
+ assert.equal(await db.collection("plans").countDocuments({familyId,title:concurrent.title}),1);
  const budget={month:"2026-12",totalMinor:500000,categoryLimits:{food:100000},revision:0};
  const settings={budgetStartDay:12,revision:0};
  for(const who of [contributor,viewer]){

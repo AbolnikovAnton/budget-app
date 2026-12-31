@@ -125,6 +125,7 @@ export const planSchema = z.object({
     return year + Math.floor((month - 1 + data.paymentCount - 1) / 12) <= 2099;
   }, { message: "invalidPlan" });
 export const updatePlanSchema = planSchema.safeExtend({ revision: z.number().int().min(1) });
+export const convertExpenseSchema = updatePlanSchema.refine(data => data.paymentCount >= 2, { message: "invalidPlan" });
 export const cancelPlanSchema = z.object({ revision: z.number().int().min(1), cancelledFrom: z.string().refine(validDate) }).strict();
 export const budgetSchema = z.object({
   month: monthSchema, totalMinor: minorSchema,

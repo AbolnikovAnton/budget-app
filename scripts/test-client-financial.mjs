@@ -23,13 +23,25 @@ try{
   const req=route.request(),path=new URL(req.url()).pathname.replace("/api/budget/","");const headers=req.headers();
   const json=(data,status=200)=>route.fulfill({status,contentType:"application/json",body:JSON.stringify(data)});
   if(path==="families")return json({user,families:[family]});
-  if(path.endsWith("/snapshot"))return json({family,budgets:[],expenses,plans,activity:[],invitations:[],nextCursor:null,dataRevision:expenses.length+plans.length});
+  if(path.endsWith("/snapshot"))return json({family,budgets:[],expenses,plans,activity:[],invitations:[],nextCursor:null,dataRevision:receipts.size});
   if(path.startsWith("operations/")){assert.equal(headers["x-budget-user"],user.id);const id=path.split("/")[1];return json({acknowledgedOperation:receipts.has(id)?id:null});}
   if(path.endsWith("/expenses")&&req.method()==="POST"){
    assert.equal(headers["x-budget-user"],user.id);const id=headers["x-budget-operation"];assert.match(id,/^[0-9a-f-]{36}$/);attempts.push(id);
    const input=req.postDataJSON();
    if(mode==="lose-before-commit"){mode="commit";return route.abort("failed");}
    if(!receipts.has(id)){expenses.push({_id:id,familyId:family._id,authorId:user.id,...input,revision:1,createdAt:date,updatedAt:date,deletedAt:null});receipts.add(id);}
+   if(mode==="commit-and-lose"){mode="commit";return route.abort("failed");}
+   return json({acknowledgedOperation:id});
+  }
+  if(/\/expenses\/[a-f0-9-]{36}$/.test(path)&&req.method()==="POST"){
+   const id=headers["x-budget-operation"]; assert.equal(headers["x-budget-user"],user.id);
+   const target=path.split("/").at(-1), {revision,...input}=req.postDataJSON();
+   if(!receipts.has(id)){
+    const index=expenses.findIndex(e=>e._id===target&&e.revision===revision);
+    assert(index>=0); const [old]=expenses.splice(index,1);
+    plans.push({_id:id,familyId:family._id,authorId:old.authorId,...input,revision:1,createdAt:date,updatedAt:date,cancelledFrom:null});
+    receipts.add(id);
+   }
    if(mode==="commit-and-lose"){mode="commit";return route.abort("failed");}
    return json({acknowledgedOperation:id});
   }
@@ -83,13 +95,51 @@ try{
  assert.equal(plans[0].totalMinor,36700); assert.equal(plans[0].paymentCount,3); assert.equal(plans[0].firstDate,"2026-12-31");
  assert.equal(plans[0].title,"Synthetic installment purchase");
  assert.equal(plans[0].payerId,user.id);
- family.members[0].role="contributor";
+ await page.getByRole("button",{name:"Расходы",exact:true}).click();
+ const original=expenses.find(e=>e.title==="Synthetic lost response");
+ await page.getByRole("button",{name:"Изменить расход: Synthetic lost response",exact:true}).click();
+ const edit=page.getByRole("dialog",{name:"Изменить расход"});
+ assert.equal(await edit.getByRole("combobox",{name:"Платежи",exact:true}).inputValue(),"single");
+ assert.equal(await edit.getByRole("textbox",{name:/^Сумма/}).inputValue(),"12.34");
+ await edit.getByRole("combobox",{name:"Платежи",exact:true}).selectOption("installments");
+ await edit.getByRole("spinbutton",{name:"Количество платежей / месяцев"}).fill("3");
+ await edit.getByRole("textbox",{name:/^Общая сумма/}).fill("367");
+ await edit.locator('input[name="date"]').fill("2026-12-31");
+ assert(await edit.getByText(/Старый расход будет заменён/).isVisible());
+ mode="commit-and-lose";
+ await edit.getByRole("button",{name:"Сохранить",exact:true}).click();
+ await edit.locator(".form-error").waitFor();
+ await page.keyboard.press("Escape");
+ await page.locator(".offline-conflicts").waitFor();
+ await page.reload({waitUntil:"networkidle"});
+ await page.locator(".offline-conflicts button.secondary").click();
+ await page.locator(".offline-conflicts").waitFor({state:"hidden"});
+ assert.equal(expenses.length,1); assert.equal(plans.length,2);
+ assert.equal(expenses.some(e=>e._id===original._id),false);
+ const converted=plans.find(p=>p.title===original.title);
+ assert.equal(converted.totalMinor,36700); assert.equal(converted.paymentCount,3); assert.equal(converted.authorId,original.authorId);
+ family.members[0].role="admin";
  family.ownerId=randomUUID();
  family.members.push({userId:family.ownerId,name:"Another owner",email:"owner@example.invalid",role:"owner"});
  await page.reload({waitUntil:"networkidle"});
+ await page.getByRole("button",{name:"Расходы",exact:true}).click();
+ await page.getByRole("button",{name:"Изменить расход: Synthetic precommit failure",exact:true}).click();
+ const demoted=page.getByRole("dialog",{name:"Изменить расход"});
+ await demoted.getByRole("combobox",{name:"Платежи",exact:true}).selectOption("installments");
+ family.members[0].role="contributor";
+ await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
+ await demoted.getByRole("alert").getByText("Для этого действия недостаточно прав.").waitFor();
+ assert(await demoted.getByRole("button",{name:"Сохранить",exact:true}).isDisabled());
+ assert.equal(expenses.length,1);assert.equal(plans.length,2);
+ await page.keyboard.press("Escape");
+ await page.reload({waitUntil:"networkidle"});
  await page.getByRole("button",{name:"Добавить расход",exact:true}).click();
  assert.equal(await page.getByRole("dialog").getByRole("combobox",{name:"Платежи",exact:true}).count(),0);
- console.log("PASS: owner purchase installments create exactly one plan; contributor cannot select installments.");
+ await page.keyboard.press("Escape");
+ await page.getByRole("button",{name:"Расходы",exact:true}).click();
+ await page.getByRole("button",{name:"Изменить расход: Synthetic precommit failure",exact:true}).click();
+ assert.equal(await page.getByRole("dialog").getByRole("combobox",{name:"Платежи",exact:true}).count(),0);
+ console.log("PASS: creation and conversion create one plan each; lost conversion response recovers without duplication; contributor cannot select installments in add or edit.");
 }finally{
  await browser?.close();
  if(server.exitCode===null){server.kill();await Promise.race([once(server,"exit"),delay(3000)]);}

@@ -7,7 +7,7 @@ import {
   type InviteInfo, type Role, canAdd, canEdit, canManage, canManagePlans, canChangeMember,
   roles, familySchema, expenseSchema, updateExpenseSchema, budgetSchema, inviteSchema,
   memberSchema, revisionSchema, idSchema, expenseCursor, parseCursor,
-  settingsSchema, planSchema, updatePlanSchema, cancelPlanSchema, todayLocal
+  settingsSchema, planSchema, updatePlanSchema, convertExpenseSchema, cancelPlanSchema, todayLocal
 } from "./domain";
 import { ZodError, z } from "zod";
 import { normalizeAvatar } from "./avatar-server";
@@ -258,6 +258,31 @@ export async function budgetService(person: Person, method: string, path: string
   }
 
   if (resource === "expenses") {
+    // Converting a recorded purchase replaces the active expense with one schedule
+    // in the SAME transaction (including its receipt and history).
+    if (method === "POST" && path.length === 4) {
+      const expenseId = assertId(path[3]);
+      const planId = sync?.id;
+      if (!planId) fail(409, "refreshRequired");
+      const { revision, ...input } = convertExpenseSchema.parse(body);
+      return writeFamily(async (c, family, member, session) => {
+        if (!canManagePlans(member.role)) fail(403, "forbidden");
+        const previous = await c.expenses.findOne({ _id: expenseId, familyId, deletedAt: null }, { session });
+        if (!previous) fail(404, "expenseNotFound");
+        if (previous.revision !== revision) fail(409, "conflict");
+        if (!family.members.some(item => item.userId === input.payerId) && input.payerId !== previous.payerId) fail(400, "payerInvalid");
+        if (await c.plans.countDocuments({ familyId }, { session }) >= 500) fail(400, "planLimit");
+        const now = new Date().toISOString();
+        const plan: InstallmentPlan = { _id: planId, familyId, ...input, authorId: previous.authorId,
+          revision: 1, createdAt: now, updatedAt: now, cancelledFrom: null };
+        const removed = await c.expenses.updateOne({ _id: expenseId, familyId, revision, deletedAt: null },
+          { $set: { deletedAt: now, updatedAt: now }, $inc: { revision: 1 } }, { session });
+        if (removed.modifiedCount !== 1) fail(409, "conflict");
+        await c.plans.insertOne(plan, { session });
+        await logActivity(c, person, familyId, "expenseConverted", input.title, session, input.totalMinor);
+        return { ok: true };
+      });
+    }
     if (method === "POST" && path.length === 3) {
       const input = expenseSchema.parse(body);
       return writeFamily(async (c, family, member, session) => {

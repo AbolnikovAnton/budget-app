@@ -146,3 +146,35 @@ test("ordinary participants can queue only their own expenses; financial adminis
   assert.equal(updated.snapshots[family._id].family.members[0].role,"contributor");
   assert.equal(projectSnapshot(updated.snapshots[family._id],updated.queue,user.id).plans.length,0);
 });
+
+test("MONEY-05 existing expense conversion projects one schedule, preserves author and avoids duplicate accounting", () => {
+  const created=op("/expenses","POST",{...expense,amountMinor:36700,date:"2026-12-31"});
+  const stored=projectSnapshot(base,[created],user.id);
+  const old={...stored.expenses[0],authorId:"30000000-0000-4000-8000-000000000003"};
+  const original={...stored,expenses:[old]};
+  const input={title:old.title,totalMinor:36700,paymentCount:3,firstDate:old.date,category:old.category,payerId:old.payerId,note:old.note,account:old.account,revision:1};
+  const conversion=op("/expenses/"+old._id,"POST",input);
+  const projected=projectSnapshot(original,[conversion],user.id);
+  assert.equal(projected.expenses.length,0);
+  assert.equal(projected.plans.length,1); assert.equal(projected.plans[0]._id,conversion.id);
+  assert.equal(projected.plans[0].authorId,old.authorId);
+  assert.equal(calculateSnapshot(projected,"2026-12",1).committedMinor,12234);
+  assert.equal(calculateSnapshot(projected,"2027-01",1).committedMinor,12233);
+  assert.equal(calculateSnapshot(projected,"2027-02",1).committedMinor,12233);
+  const subsequent=op("/plans/"+conversion.id,"PATCH",{...input,revision:1,title:"Edited schedule"});
+  assert.equal(projectSnapshot(projected,[conversion,subsequent],user.id).plans[0].title,"Edited schedule");
+  assert.equal(projectSnapshot(projected,[conversion],user.id).plans.length,1);
+  const stale={...original,expenses:[{...old,revision:2}]};
+  assert.deepEqual(projectSnapshot(stale,[conversion],user.id).expenses,stale.expenses);
+  assert.equal(projectSnapshot(stale,[conversion],user.id).plans.length,0);
+  assert.equal(projectSnapshot(original,[{...conversion,status:"blocked"}],user.id).expenses.length,1);
+  assert.throws(()=>op("/expenses/"+old._id,"POST",{...input,paymentCount:1}));
+  for (const role of ["owner","admin","contributor","viewer"] as const) {
+    const currentFamily={...family,members:family.members.map(m=>({...m,role}))};
+    const snapshot={...original,family:currentFamily};
+    const record={...account(),families:[currentFamily],snapshots:{[family._id]:snapshot}};
+    const manage=role==="owner"||role==="admin";
+    assert.equal(canQueueOperation(record,conversion),manage);
+    assert.equal(projectSnapshot(snapshot,[conversion],user.id).plans.length,manage?1:0);
+  }
+});
